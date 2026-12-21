@@ -1,0 +1,17 @@
+# Entorno virtual y caché de Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Datos locales y capturas privadas en tiempo de ejecución
+calibracion.json
+capturas/
+.tmp_ai_review_*.jpg
+
+# Modelos binarios y motor TTS local
+models/*.task
+tts/cache/
+tts/piper/
+tts/*.onnx
+tts/*.onnx.json

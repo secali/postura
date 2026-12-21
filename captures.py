@@ -1,0 +1,120 @@
+"""Gestión local de capturas de pantalla (fotogramas anotados) al saltar avisos de postura."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Optional, Sequence
+
+import cv2
+import numpy as np
+
+BASE_DIR = Path(__file__).resolve().parent
+CAPTURES_DIR = BASE_DIR / "capturas"
+HISTORY_FILENAME = "historial.json"
+MAX_CAPTURES = 20
+
+
+@dataclass
+class CaptureEntry:
+    """Registro de una captura guardada al saltar un aviso de mala postura."""
+
+    filename: str
+    timestamp: str
+    issues: list[str] = field(default_factory=list)
+
+
+def _history_path(captures_dir: Path) -> Path:
+    return captures_dir / HISTORY_FILENAME
+
+
+def _write_history(captures_dir: Path, entries: Sequence[CaptureEntry]) -> None:
+    captures_dir.mkdir(parents=True, exist_ok=True)
+    _history_path(captures_dir).write_text(
+        json.dumps([asdict(e) for e in entries], indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def load_capture_history(captures_dir: Path = CAPTURES_DIR) -> list[CaptureEntry]:
+    """Carga el historial de capturas (más recientes primero) omitiendo archivos ausentes."""
+    hp = _history_path(captures_dir)
+    if not hp.is_file():
+        return []
+    try:
+        raw = json.loads(hp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(raw, list):
+        return []
+
+    entries: list[CaptureEntry] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        filename = str(item.get("filename", "")).strip()
+        if not filename or "/" in filename or "\\" in filename:
+            continue
+        if not (captures_dir / filename).is_file():
+            continue
+        ts = str(item.get("timestamp", "")).strip()
+        raw_issues = item.get("issues")
+        issues = (
+            [str(x).strip() for x in raw_issues if str(x).strip()]
+            if isinstance(raw_issues, list)
+            else []
+        )
+        entries.append(CaptureEntry(filename=filename, timestamp=ts, issues=issues))
+    return entries
+
+
+def save_alert_capture(
+    frame_bgr: np.ndarray,
+    issues: Sequence[str],
+    captures_dir: Path = CAPTURES_DIR,
+    max_captures: int = MAX_CAPTURES,
+) -> Optional[CaptureEntry]:
+    """Guarda el fotograma anotado como JPEG y recorta el historial a `max_captures`."""
+    captures_dir.mkdir(parents=True, exist_ok=True)
+    now = datetime.now()
+    base_name = now.strftime("alerta_%Y%m%d_%H%M%S_%f")[:-3]
+    filename = f"{base_name}.jpg"
+    counter = 1
+    while (captures_dir / filename).exists():
+        filename = f"{base_name}_{counter}.jpg"
+        counter += 1
+
+    target = captures_dir / filename
+    ok = cv2.imwrite(str(target), frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    if not ok:
+        target.unlink(missing_ok=True)
+        return None
+
+    entry = CaptureEntry(
+        filename=filename,
+        timestamp=now.strftime("%Y-%m-%d %H:%M:%S"),
+        issues=[str(x).strip() for x in issues if str(x).strip()],
+    )
+    entries = load_capture_history(captures_dir)
+    entries.insert(0, entry)
+
+    limit = max(1, int(max_captures))
+    kept = entries[:limit]
+    evicted = entries[limit:]
+    for old in evicted:
+        (captures_dir / old.filename).unlink(missing_ok=True)
+
+    _write_history(captures_dir, kept)
+    return entry
+
+
+def clear_captures(captures_dir: Path = CAPTURES_DIR) -> None:
+    """Elimina todas las capturas guardadas y vacía el historial."""
+    if captures_dir.is_dir():
+        for entry in load_capture_history(captures_dir):
+            (captures_dir / entry.filename).unlink(missing_ok=True)
+        for leftover in captures_dir.glob("alerta_*.jpg"):
+            leftover.unlink(missing_ok=True)
+    _write_history(captures_dir, [])
