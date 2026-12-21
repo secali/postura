@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_AI_MODEL = "gemini-4-hydrogen-low"
+DEFAULT_AI_MODEL = "gemini-helium-low"
 
 REVIEW_SCHEMA = json.dumps(
     {

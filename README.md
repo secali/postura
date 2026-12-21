@@ -55,7 +55,7 @@ python3 -m venv .venv
 ./ejecutar.sh --cooldown 60           # Segundos entre avisos (defecto: 60)
 ./ejecutar.sh --break-minutes 40      # Recordatorio de pausa activa (0 desactiva; defecto: 40)
 ./ejecutar.sh --lite                  # Usar modelo lite en vez de full
-./ejecutar.sh --ai-model gemini-4-hydrogen-low  # Modelo de agy para revisión IA
+./ejecutar.sh --ai-model gemini-helium-low      # Modelo de agy para revisión IA
 ./ejecutar.sh --no-voice              # Desactivar voz Piper TTS
 ./ejecutar.sh --sound                 # Activar timbre antes de la voz
 ./ejecutar.sh --no-notify             # Sin notificación visual
