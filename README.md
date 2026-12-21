@@ -1,5 +1,7 @@
 # Monitor de Postura (cuello, cervical, cabeza y hombros)
 
+![Monitor de Postura en el escritorio con seguimiento de landmarks](docs/images/banner.jpg)
+
 Programa local y ligero que usa tu webcam, **MediaPipe Pose Landmarker (`full`)** con **Filtro 1€** antitemblor e integrador temporal con histéresis para detectar mala postura sostenida en tiempo real y avisarte con una notificación de escritorio y **voz local en español (Piper TTS neural)**.
 
 Todo el procesamiento continuo ocurre en tu equipo; no se guarda ni se envía ninguna imagen durante la vigilancia normal. Solo si activas **Validar cal. con IA** o pulsas **Revisar con IA**, se envía una única captura puntual a Antigravity CLI (`agy`) y la foto temporal se borra inmediatamente.
@@ -60,6 +62,10 @@ python3 -m venv .venv
 ```
 
 ## Qué detecta
+
+![Comparativa visual: postura neutra, cabeza adelantada, cuello flexionado mirando abajo y espalda escurrida con hombros encorvados](docs/images/posture-guide.jpg)
+
+<sub>De izquierda a derecha: <b>postura neutra de referencia</b> · <b>cabeza adelantada</b> · <b>cuello flexionado / mirando abajo</b> · <b>espalda escurrida y hombros encorvados</b>.</sub>
 
 - **Hombros tensos / subidos** (subida de uno o ambos hombros con acortamiento cuello–hombro; requiere calibrar con `C`)
 - **Hombros adelantados / encorvados** (hombros hacia delante o cerrados respecto a tu referencia; requiere calibrar con `C`)
