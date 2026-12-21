@@ -6,7 +6,7 @@ Definir el filtrado antitemblor, la calibración robusta y retrocompatible, la a
 
 ## Requirements
 
-### Requirement: Suavizado antitemblor con Filtro 1€ y EMA
+### Requirement: Suavizado antitemblor con One Euro Filter y EMA
 
 The system SHALL apply independent One Euro filters (`OneEuroFilter` / `LandmarkSmoother`) on tracked upper-body landmarks and exponential moving average (`ema_alpha = 0.35` by default) on extracted `PostureMetrics` to suppress frame-to-frame jitter without introducing excessive lag.
 

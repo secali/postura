@@ -839,7 +839,7 @@ class PostureCoreTests(unittest.TestCase):
         center = _robust_center(samples)
         self.assertAlmostEqual(center, 0.705, places=2)
 
-        # Filtro 1€ amortigua ruido en reposo y sigue saltos rápidos sin quedarse atrás
+        # One Euro Filter amortigua ruido en reposo y sigue saltos rápidos sin quedarse atrás
         f = OneEuroFilter(min_cutoff=0.85, beta=4.5)
         vals = [f.filter(0.50 + (0.004 if i % 2 == 0 else -0.004), i * 0.08) for i in range(15)]
         jitter_std = float(np.std(vals[5:]))
@@ -849,7 +849,7 @@ class PostureCoreTests(unittest.TestCase):
         fast = f.filter(0.75, 16 * 0.08)
         self.assertGreater(fast, 0.71)
 
-        # A 1 FPS (dt=1.0 s) el Filtro 1€ sigue suavizando sin reiniciarse entre fotogramas
+        # A 1 FPS (dt=1.0 s) el One Euro Filter sigue suavizando sin reiniciarse entre fotogramas
         f_low = OneEuroFilter(min_cutoff=0.85, beta=4.5)
         low_fps_vals = [
             f_low.filter(0.50 + (0.010 if i % 2 == 0 else -0.010), float(i))

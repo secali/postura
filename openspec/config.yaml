@@ -4,7 +4,7 @@ context: |
   Proyecto: Monitor de Postura local (cuello, cervical, cabeza y hombros) en Linux.
   Stack técnico: Python (.venv), MediaPipe Pose Landmarker (full/lite), OpenCV, Tkinter, Piper TTS neural local, Antigravity CLI (agy).
   Módulos principales:
-    - posture_core.py: lógica pura de extracción de métricas, presets, evaluación ergonómica, Filtro 1€, calibración y máquina de estados.
+    - posture_core.py: lógica pura de extracción de métricas, presets, evaluación ergonómica, One Euro Filter, calibración y máquina de estados.
     - postura.py: interfaz Tkinter, webcam, overlay y alertas.
     - tts_engine.py: síntesis de voz local en español con caché WAV y fallback.
     - captures.py: historial circular de capturas anotadas en capturas/.

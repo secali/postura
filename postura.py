@@ -250,7 +250,7 @@ def send_alert(
 
 
 class PostureDetector:
-    """Envoltorio de MediaPipe PoseLandmarker con filtro 1€ sobre los puntos 2D."""
+    """Envoltorio de MediaPipe PoseLandmarker con One Euro Filter sobre los puntos 2D."""
 
     def __init__(self, model_path: Path = MODEL_PATH) -> None:
         ensure_model(model_path)

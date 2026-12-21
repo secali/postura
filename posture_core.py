@@ -31,7 +31,7 @@ HYSTERESIS_EXIT_FACTOR = 0.85
 
 
 class OneEuroFilter:
-    """Filtro 1€ (Casiez et al., CHI 2012) para eliminar jitter sin añadir retardo."""
+    """One Euro Filter (Casiez et al., CHI 2012) para eliminar jitter sin añadir retardo."""
 
     def __init__(
         self,
@@ -86,7 +86,7 @@ class FilteredLandmark:
 
 
 class LandmarkSmoother:
-    """Aplica filtros 1€ independientes a los puntos clave del tren superior."""
+    """Aplica instancias independientes de One Euro Filter a los puntos clave del tren superior."""
 
     TRACKED_INDICES = (
         NOSE,

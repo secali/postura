@@ -2,7 +2,7 @@
 
 ![Monitor de Postura en el escritorio con seguimiento de landmarks](docs/images/banner.jpg)
 
-Programa local y ligero que usa tu webcam, **MediaPipe Pose Landmarker (`full`)** con **Filtro 1€** antitemblor e integrador temporal con histéresis para detectar mala postura sostenida en tiempo real y avisarte con una notificación de escritorio y **voz local en español (Piper TTS neural)**.
+Programa local y ligero que usa tu webcam, **MediaPipe Pose Landmarker (`full`)** con **One Euro Filter** antitemblor e integrador temporal con histéresis para detectar mala postura sostenida en tiempo real y avisarte con una notificación de escritorio y **voz local en español (Piper TTS neural)**.
 
 Todo el procesamiento continuo ocurre en tu equipo; no se guarda ni se envía ninguna imagen durante la vigilancia normal. Solo si activas **Validar cal. con IA** o pulsas **Revisar con IA**, se envía una única captura puntual a Antigravity CLI (`agy`) y la foto temporal se borra inmediatamente.
 
@@ -84,7 +84,7 @@ python3 -m venv .venv
 ## Estructura del proyecto
 
 - [`postura.py`](postura.py): aplicación principal (GUI con Tkinter, bucle de webcam, notificaciones, bandeja de capturas y CLI).
-- [`posture_core.py`](posture_core.py): extracción de métricas con MediaPipe, Filtro 1€, calibración y evaluación postural con histéresis.
+- [`posture_core.py`](posture_core.py): extracción de métricas con MediaPipe, One Euro Filter, calibración y evaluación postural con histéresis.
 - [`captures.py`](captures.py): guardado y rotación de capturas anotadas de avisos en `capturas/` (hasta 20 recientes).
 - [`tts_engine.py`](tts_engine.py): síntesis de voz local con Piper TTS y caché de audios en `tts/cache/`.
 - [`ai_reviewer.py`](ai_reviewer.py): integración puntual opcional con `agy` para revisión fisioterapéutica de una captura.
