@@ -174,7 +174,7 @@ def review_posture_image(
         f"Ten en cuenta que {contexto} y que la cámara puede estar colocada de forma oblicua (~30°), "
         f"así que no confundas el ángulo de cámara con cabeza ladeada.{metrics_block} "
         f"Valora cuello/cervical (cabeza adelantada, flexión excesiva hacia abajo o extensión/cabeza demasiado levantada hacia arriba), hombros (tensión/elevación o "
-        f"protracción/redondeo hacia delante) y naturalidad: el usuario tiene cierto grado de rectificación "
+        f"protracción/redondeo hacia delante), inclinación hacia la pantalla, escurrimiento en la silla y naturalidad: el usuario tiene cierto grado de rectificación "
         f"cervical, así que NO recomiendes retracciones forzadas de barbilla ni postura militar rígida; "
         f"prioriza mirada horizontal cómoda, ausencia de flexión cervical sostenida, hombros sueltos, "
         f"apoyo en respaldo y pausas breves de movilidad. "

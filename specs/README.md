@@ -15,4 +15,4 @@ Este repositorio sigue **Spec-Driven Development (SDD)**: cada cambio relevante 
 | --- | --- | --- | --- |
 | 001 | Sistema base de monitorización postural | Implementada | [001-sistema-postura-base.md](001-sistema-postura-base.md) |
 | 002 | Detección de cuello extendido / mirando arriba | Implementada | [002-deteccion-extension-cervical.md](002-deteccion-extension-cervical.md) |
-| 003 | Detección postural integral, flexión angular y evaluación combinada | Aprobada | [003-deteccion-postural-integral.md](003-deteccion-postural-integral.md) |
+| 003 | Detección postural integral, flexión angular y evaluación combinada | Implementada | [003-deteccion-postural-integral.md](003-deteccion-postural-integral.md) |

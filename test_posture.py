@@ -708,17 +708,26 @@ class PostureCoreTests(unittest.TestCase):
         mon.add_calibration_sample(base_m)
         mon.finish_calibration()
 
-        # Hombros desnivelados justo por encima del umbral (>8.0°, ~9.0°)
+        # Hombros desnivelados justo por encima del umbral (>6.5°, ~7.05°)
         borderline_bad = extract_metrics(
-            make_frontal_landmarks(left_shoulder=(0.30, 0.602), right_shoulder=(0.70, 0.687)),
+            make_frontal_landmarks(left_shoulder=(0.30, 0.640), right_shoulder=(0.70, 0.706)),
             640,
             480,
         )
-        # Fotograma con leve ruido a ~7.6° (bajo 8.0° sin histéresis, pero > 8.0*0.85=6.8° con histéresis)
+        # Fotograma con leve ruido a ~5.99° (bajo 6.5° sin histéresis, pero > 6.5*0.85=5.525° con histéresis)
         slight_dip = extract_metrics(
-            make_frontal_landmarks(left_shoulder=(0.30, 0.610), right_shoulder=(0.70, 0.681)),
+            make_frontal_landmarks(left_shoulder=(0.30, 0.642), right_shoulder=(0.70, 0.698)),
             640,
             480,
+        )
+        self.assertTrue(evaluate_posture(slight_dip, mon.calibration, "normal").is_good)
+        self.assertFalse(
+            evaluate_posture(
+                slight_dip,
+                mon.calibration,
+                "normal",
+                active_issues=["Hombros desnivelados"],
+            ).is_good
         )
         mon.update(base_m, 0.0)
         mon.update(borderline_bad, 1.0)
@@ -969,6 +978,14 @@ class PostureCoreTests(unittest.TestCase):
             "Tienes la cabeza muy levantada, baja ligeramente la mirada.",
         )
         self.assertEqual(
+            format_spoken_message(["Inclinado hacia la pantalla"]),
+            "Te estás inclinando hacia la pantalla, apóyate en el respaldo.",
+        )
+        self.assertEqual(
+            format_spoken_message(["Espalda escurrida en la silla"]),
+            "Te estás escurriendo en la silla, recoloca la espalda en el respaldo.",
+        )
+        self.assertEqual(
             format_spoken_message(
                 [
                     "Hombros tensos / subidos",
@@ -1198,6 +1215,210 @@ class PostureCoreTests(unittest.TestCase):
 
         ev_uncal = evaluate_posture(looking_up, calibration=None, sensitivity="normal")
         self.assertIn("Cuello extendido / mirando arriba", ev_uncal.issues)
+
+    def test_oblique_angular_flexion_and_no_false_head_tilt_on_pitch(self) -> None:
+        w, h = 640, 480
+        base = dict(
+            nose=(218.0 / w, 190.0 / h),
+            left_eye=(264.0 / w, 166.0 / h),
+            right_eye=(224.0 / w, 165.0 / h),
+            left_ear=(312.0 / w, 181.0 / h),
+            right_ear=(244.0 / w, 178.0 / h),
+            left_shoulder=(445.0 / w, 382.0 / h),
+            right_shoulder=(188.0 / w, 355.0 / h),
+        )
+        m0 = extract_metrics(make_frontal_landmarks(**base), w, h)
+        assert m0 is not None
+        mon = PostureMonitorState()
+        mon.start_calibration(0.0, 1.0)
+        mon.add_calibration_sample(m0)
+        cal = mon.finish_calibration()
+        assert cal is not None
+
+        # Flexión moderada ~12° (debería saltar en media-alta usando head_pitch_deg)
+        import math
+
+        rad = math.radians(12.0)
+        flex = dict(base)
+        flex["nose"] = (218.0 / w, (190.0 + 94.0 * math.sin(rad)) / h)
+        flex["left_eye"] = (264.0 / w, (166.0 + 55.0 * math.sin(rad)) / h)
+        flex["right_eye"] = (224.0 / w, (165.0 + 55.0 * math.sin(rad)) / h)
+        m_flex = extract_metrics(make_frontal_landmarks(**flex), w, h)
+        assert m_flex is not None
+        ev_flex = evaluate_posture(m_flex, cal, "media-alta")
+        self.assertIn("Cuello flexionado / mirando abajo", ev_flex.issues)
+
+        # Geometría real mirando arriba: detecta extensión sin falso positivo de cabeza ladeada
+        w2, h2 = 480, 360
+        looking_up_real = extract_metrics(
+            make_frontal_landmarks(
+                nose=(200.8 / w2, 126.1 / h2),
+                left_eye=(232.5 / w2, 111.6 / h2),
+                right_eye=(203.6 / w2, 106.5 / h2),
+                left_ear=(268.9 / w2, 134.9 / h2),
+                right_ear=(219.4 / w2, 121.8 / h2),
+                left_shoulder=(347.7 / w2, 272.1 / h2),
+                right_shoulder=(150.0 / w2, 261.4 / h2),
+            ),
+            w2,
+            h2,
+        )
+        assert looking_up_real is not None
+        legacy_cal = CalibrationData(
+            mode="oblicua",
+            facing_sign=-1,
+            head_pitch_ratio=0.0378,
+            neck_angle_deg=-4.0,
+            ear_height_ratio=0.7256,
+            nose_height_ratio=0.6878,
+            shoulder_tilt_deg=7.9,
+            head_tilt_deg=1.1,
+            yaw_asymmetry=-0.87,
+        )
+        for sens in ("media-alta", "normal"):
+            ev_up = evaluate_posture(looking_up_real, legacy_cal, sens)
+            self.assertIn("Cuello extendido / mirando arriba", ev_up.issues, sens)
+            self.assertNotIn("Cabeza inclinada lateralmente", ev_up.issues, sens)
+
+    def test_lean_closer_and_chair_slouch_detected_without_false_positives(self) -> None:
+        from dataclasses import replace
+
+        w, h = 640, 480
+        base = dict(
+            nose=(218.0 / w, 190.0 / h),
+            left_eye=(264.0 / w, 166.0 / h),
+            right_eye=(224.0 / w, 165.0 / h),
+            left_ear=(312.0 / w, 181.0 / h),
+            right_ear=(244.0 / w, 178.0 / h),
+            left_shoulder=(445.0 / w, 382.0 / h),
+            right_shoulder=(188.0 / w, 355.0 / h),
+        )
+        m0 = extract_metrics(make_frontal_landmarks(**base), w, h)
+        assert m0 is not None
+        mon = PostureMonitorState()
+        mon.start_calibration(0.0, 1.0)
+        mon.add_calibration_sample(m0)
+        cal = mon.finish_calibration()
+        assert cal is not None
+
+        # Acercarse en bloque ~16% hacia la pantalla
+        s = 1.16
+        cx, cy = 320.0, 260.0
+        closer = {
+            k: ((cx + (x * w - cx) * s) / w, (cy + (y * h - cy) * s) / h)
+            for k, (x, y) in base.items()
+        }
+        m_closer = extract_metrics(make_frontal_landmarks(**closer), w, h)
+        assert m_closer is not None
+        self.assertIn(
+            "Inclinado hacia la pantalla",
+            evaluate_posture(m_closer, cal, "media-alta").issues,
+        )
+        # Fallback en calibración heredada sin head_scale_norm
+        legacy_cal = replace(cal, head_scale_norm=0.0)
+        self.assertIn(
+            "Inclinado hacia la pantalla",
+            evaluate_posture(m_closer, legacy_cal, "media-alta").issues,
+        )
+
+        # Escurrirse hacia abajo en la silla (dy = +0.11)
+        slouched = {k: (x, y + 0.11) for k, (x, y) in base.items()}
+        m_slouch = extract_metrics(make_frontal_landmarks(**slouched), w, h)
+        assert m_slouch is not None
+        self.assertIn(
+            "Espalda escurrida en la silla",
+            evaluate_posture(m_slouch, cal, "media-alta").issues,
+        )
+
+        # Ajuste pequeño (dy = +0.05) o sentarse más erguido (dy = -0.08) -> OK
+        small_shift = {k: (x, y + 0.05) for k, (x, y) in base.items()}
+        m_small = extract_metrics(make_frontal_landmarks(**small_shift), w, h)
+        assert m_small is not None
+        self.assertTrue(evaluate_posture(m_small, cal, "media-alta").is_good)
+
+        taller = {k: (x, y - 0.08) for k, (x, y) in base.items()}
+        m_taller = extract_metrics(make_frontal_landmarks(**taller), w, h)
+        assert m_taller is not None
+        self.assertTrue(evaluate_posture(m_taller, cal, "media-alta").is_good)
+
+    def test_combined_moderate_posture_faults_detected(self) -> None:
+        w, h = 640, 480
+        base = dict(
+            nose=(218.0 / w, 190.0 / h),
+            left_eye=(264.0 / w, 166.0 / h),
+            right_eye=(224.0 / w, 165.0 / h),
+            left_ear=(312.0 / w, 181.0 / h),
+            right_ear=(244.0 / w, 178.0 / h),
+            left_shoulder=(445.0 / w, 382.0 / h),
+            right_shoulder=(188.0 / w, 355.0 / h),
+        )
+        m0 = extract_metrics(make_frontal_landmarks(**base), w, h)
+        assert m0 is not None
+        mon = PostureMonitorState()
+        mon.start_calibration(0.0, 1.0)
+        mon.add_calibration_sample(m0)
+        cal = mon.finish_calibration()
+        assert cal is not None
+
+        def mk(**mods):
+            d = dict(base)
+            for k, (dx_px, dy_px) in mods.items():
+                d[k] = (d[k][0] + dx_px / w, d[k][1] + dy_px / h)
+            return extract_metrics(make_frontal_landmarks(**d), w, h)
+
+        # Un único factor moderado (solo hombro caído ~4.8° < 5.5°) -> sigue siendo buena postura
+        single_mod = mk(right_shoulder=(0.0, 21.5))
+        assert single_mod is not None
+        self.assertTrue(evaluate_posture(single_mod, cal, "media-alta").is_good)
+
+        # Caso A: apoyado en reposabrazos (hombro caído ~4.8° + cabeza ladeada ~6.2°)
+        armrest = mk(
+            right_shoulder=(0.0, 21.5),
+            left_eye=(0.0, -2.2),
+            right_eye=(0.0, 2.2),
+            left_ear=(0.0, -3.5),
+            right_ear=(0.0, 3.5),
+        )
+        assert armrest is not None
+        ev_arm = evaluate_posture(armrest, cal, "media-alta")
+        self.assertFalse(ev_arm.is_good)
+        self.assertIn("Hombros desnivelados", ev_arm.issues)
+        self.assertIn("Cabeza inclinada lateralmente", ev_arm.issues)
+
+        # Histéresis combinada: algo menor que el umbral de entrada pero dentro de 0.85x se mantiene
+        armrest_mild = mk(
+            right_shoulder=(0.0, 19.0),
+            left_eye=(0.0, -1.9),
+            right_eye=(0.0, 1.9),
+            left_ear=(0.0, -3.0),
+            right_ear=(0.0, 3.0),
+        )
+        assert armrest_mild is not None
+        self.assertTrue(evaluate_posture(armrest_mild, cal, "media-alta").is_good)
+        self.assertFalse(
+            evaluate_posture(
+                armrest_mild,
+                cal,
+                "media-alta",
+                active_issues=["Hombros desnivelados", "Cabeza inclinada lateralmente"],
+            ).is_good
+        )
+
+        # Caso B: slouch moderado multipunto (cabeza 2.5cm adelante + hombro 2cm adelante + 10° abajo)
+        px = 6.5
+        slouch_combo = mk(
+            nose=(-2.5 * px, 14.0),
+            left_eye=(-2.5 * px, 7.0),
+            right_eye=(-2.5 * px, 7.0),
+            left_ear=(-2.5 * px, 0.0),
+            right_ear=(-2.5 * px, 0.0),
+            left_shoulder=(-2.0 * px, -1.0 * px),
+            right_shoulder=(0.0, 0.0),
+        )
+        assert slouch_combo is not None
+        ev_combo = evaluate_posture(slouch_combo, cal, "media-alta")
+        self.assertFalse(ev_combo.is_good)
+        self.assertGreaterEqual(len(ev_combo.issues), 2)
 
     def test_ppm_and_detector_integration(self) -> None:
         from postura import MODEL_PATH, PostureDetector, ppm_from_rgb

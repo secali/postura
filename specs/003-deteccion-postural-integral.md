@@ -1,6 +1,6 @@
 # Spec 003: Detección postural integral, flexión angular y evaluación combinada
 
-- **Estado:** Aprobada
+- **Estado:** Implementada
 - **Fecha:** 2026-12-21
 - **Módulos afectados:** `posture_core.py`, `tts_engine.py`, `ai_reviewer.py`, `README.md`, `test_posture.py`
 

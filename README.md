@@ -51,6 +51,9 @@ cd /var/home/PC/Proyectos/postura
 - **Cabeza adelantada (cervical)** (en vista oblicua ~30° y frontal con calibración)
 - **Cuello flexionado / mirando abajo**
 - **Cuello extendido / mirando arriba** (extensión cervical sostenida por mirada o barbilla demasiado elevada)
+- **Inclinado hacia la pantalla** (acercamiento sostenido en bloque hacia el monitor)
+- **Espalda escurrida en la silla** (deslizamiento marcado hacia abajo en el asiento)
+- **Evaluación combinada multipunto** (avisa cuando varios desvíos moderados se acumulan a la vez)
 - **Cabeza inclinada lateralmente**
 - **Hombros desnivelados**
 - **Cabeza desplazada a un lado** (solo modo frontal)
