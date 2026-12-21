@@ -1,0 +1,28 @@
+schema: spec-driven
+
+context: |
+  Proyecto: Monitor de Postura local (cuello, cervical, cabeza y hombros) en Linux.
+  Stack técnico: Python (.venv), MediaPipe Pose Landmarker (full/lite), OpenCV, Tkinter, Piper TTS neural local, Antigravity CLI (agy).
+  Módulos principales:
+    - posture_core.py: lógica pura de extracción de métricas, presets, evaluación ergonómica, Filtro 1€, calibración y máquina de estados.
+    - postura.py: interfaz Tkinter, webcam, overlay y alertas.
+    - tts_engine.py: síntesis de voz local en español con caché WAV y fallback.
+    - captures.py: historial circular de capturas anotadas en capturas/.
+    - ai_reviewer.py: revisión fisioterapéutica puntual con agy -p (--output-format json).
+  Tests: .venv/bin/python -m unittest discover -v (test_posture.py).
+  Restricciones ergonómicas y de diseño:
+    - El usuario tiene cierto grado de rectificación cervical: NUNCA recomendar retracciones forzadas de barbilla ni postura militar rígida; priorizar mirada horizontal cómoda, hombros sueltos, apoyo en respaldo y pausas breves.
+    - Presets SensitivityPreset deben mantener estrictamente alta < media-alta < normal < baja en todos los campos.
+    - Mantener retrocompatibilidad con calibracion.json existentes.
+
+rules:
+  proposal:
+    - Incluir motivación ergonómica o técnica, alcance exacto de módulos afectados y compatibilidad hacia atrás.
+  specs:
+    - Escribir requisitos con encabezado "### Requirement:" e incluir la palabra clave normativa SHALL o MUST en el cuerpo de cada requisito.
+    - Incluir al menos un escenario "#### Scenario:" por requisito con viñetas "- **WHEN**" y "- **THEN**" (opcionalmente "- **GIVEN**" y "- **AND**").
+    - Documentar explícitamente umbrales numéricos y prevención de falsos positivos.
+  design:
+    - Explicar la geometría/fórmulas usadas, interacción con histéresis y compatibilidad con calibracion.json.
+  tasks:
+    - Listar pasos verificables e incluir siempre la ejecución de ".venv/bin/python -m unittest discover -v".

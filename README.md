@@ -59,6 +59,11 @@ cd /var/home/PC/Proyectos/postura
 - **Cabeza desplazada a un lado** (solo modo frontal)
 - **Cuello adelantado en vista lateral** (ángulo oreja–hombro respecto a la vertical)
 
-## Desarrollo guiado por especificaciones (SDD)
+## Desarrollo guiado por especificaciones (OpenSpec)
 
-Los cambios funcionales y de ergonomía se especifican primero en [specs/README.md](specs/README.md) antes de implementarse y verificarse con la suite de pruebas (`unittest`).
+Este repositorio usa **OpenSpec** (`schema: spec-driven`):
+
+- [`openspec/config.yaml`](openspec/config.yaml): contexto del proyecto, restricciones ergonómicas y reglas por artefacto.
+- [`openspec/specs/`](openspec/specs/): especificaciones vigentes (fuente de verdad): `posture-evaluation`, `calibration-and-monitoring` y `notifications-and-ai-review`.
+- `openspec/changes/`: propuestas de cambio activas (cada cambio en su carpeta con `proposal.md`, `specs/`, `design.md` y `tasks.md`).
+- [`openspec/changes/archive/`](openspec/changes/archive/): historial de cambios ya implementados y archivados.

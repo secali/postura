@@ -1420,6 +1420,58 @@ class PostureCoreTests(unittest.TestCase):
         self.assertFalse(ev_combo.is_good)
         self.assertGreaterEqual(len(ev_combo.issues), 2)
 
+    def test_openspec_structure_valid(self) -> None:
+        import re
+
+        root = Path(__file__).resolve().parent
+        openspec = root / "openspec"
+        self.assertFalse((root / "specs").exists(), "El directorio legado specs/ debe retirarse")
+
+        cfg = openspec / "config.yaml"
+        self.assertTrue(cfg.is_file())
+        cfg_txt = cfg.read_text(encoding="utf-8")
+        for token in ("schema: spec-driven", "context:", "rules:"):
+            self.assertIn(token, cfg_txt)
+
+        def assert_valid_spec_md(path: Path, require_purpose: bool, delta: bool) -> None:
+            text = path.read_text(encoding="utf-8")
+            if require_purpose:
+                self.assertIn("## Purpose", text, str(path))
+                self.assertIn("## Requirements", text, str(path))
+            if delta:
+                self.assertTrue(
+                    "## ADDED Requirements" in text or "## MODIFIED Requirements" in text,
+                    str(path),
+                )
+            reqs = re.split(r"(?m)^### Requirement:\s*", text)[1:]
+            self.assertGreaterEqual(len(reqs), 1, f"Sin requisitos en {path}")
+            for req in reqs:
+                body = req.split("#### Scenario:")[0]
+                self.assertTrue(
+                    "SHALL" in body or "MUST" in body,
+                    f"Falta SHALL/MUST en requisito de {path}",
+                )
+                scenarios = re.split(r"(?m)^#### Scenario:\s*", req)[1:]
+                self.assertGreaterEqual(len(scenarios), 1, f"Sin escenarios en {path}")
+                for sc in scenarios:
+                    self.assertIn("- **WHEN**", sc, str(path))
+                    self.assertIn("- **THEN**", sc, str(path))
+
+        for cap in ("posture-evaluation", "calibration-and-monitoring", "notifications-and-ai-review"):
+            spec_path = openspec / "specs" / cap / "spec.md"
+            self.assertTrue(spec_path.is_file(), str(spec_path))
+            assert_valid_spec_md(spec_path, require_purpose=True, delta=False)
+
+        archived = sorted((openspec / "changes" / "archive").iterdir())
+        self.assertGreaterEqual(len(archived), 2)
+        for ch_dir in archived:
+            for artifact in ("proposal.md", "design.md", "tasks.md"):
+                self.assertTrue((ch_dir / artifact).is_file(), str(ch_dir / artifact))
+            deltas = list((ch_dir / "specs").glob("*/spec.md"))
+            self.assertGreaterEqual(len(deltas), 1, str(ch_dir))
+            for delta_path in deltas:
+                assert_valid_spec_md(delta_path, require_purpose=False, delta=True)
+
     def test_ppm_and_detector_integration(self) -> None:
         from postura import MODEL_PATH, PostureDetector, ppm_from_rgb
 
