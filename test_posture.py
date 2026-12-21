@@ -668,8 +668,12 @@ class PostureCoreTests(unittest.TestCase):
         self.assertIn("Cuello algo adelantado al calibrar", warns)
         self.assertIn("Mirada algo baja al calibrar", warns)
 
-        up_cal = CalibrationData(mode="oblicua", head_pitch_ratio=-0.10)
+        up_cal = CalibrationData(mode="oblicua", head_pitch_ratio=-0.04)
         self.assertIn("Cabeza algo levantada al calibrar", audit_calibration(up_cal))
+        up_cal_deg = CalibrationData(mode="oblicua", head_pitch_deg=-6.5, head_pitch_ratio=0.01)
+        self.assertIn("Cabeza algo levantada al calibrar", audit_calibration(up_cal_deg))
+        neutral_deg = CalibrationData(mode="oblicua", head_pitch_deg=5.0, head_pitch_ratio=0.04)
+        self.assertNotIn("Cabeza algo levantada al calibrar", audit_calibration(neutral_deg))
 
         good = extract_metrics(make_frontal_landmarks(), 640, 480)
         mon = PostureMonitorState(
@@ -1060,21 +1064,102 @@ class PostureCoreTests(unittest.TestCase):
         self.assertNotIn("Hombros tensos / subidos", ev_up.issues)
         self.assertNotIn("Cuello flexionado / mirando abajo", ev_up.issues)
 
-        # Histéresis: delta entre 0.85 * 0.085 (0.07225) y 0.085 -> solo se mantiene si ya estaba activo
-        borderline = replace(upright, head_pitch_ratio=cal.head_pitch_ratio - 0.078)
-        ev_enter = evaluate_posture(borderline, calibration=cal, sensitivity="normal")
+        # Histéresis con calibración nueva (head_pitch_deg): entre 8.5° y 10.0° en normal
+        assert cal.head_pitch_deg is not None
+        borderline_deg = replace(upright, head_pitch_deg=cal.head_pitch_deg - 9.2)
+        ev_enter = evaluate_posture(borderline_deg, calibration=cal, sensitivity="normal")
         self.assertTrue(ev_enter.is_good, ev_enter.issues)
         ev_keep = evaluate_posture(
-            borderline,
+            borderline_deg,
             calibration=cal,
             sensitivity="normal",
             active_issues=["Cuello extendido / mirando arriba"],
         )
         self.assertIn("Cuello extendido / mirando arriba", ev_keep.issues)
 
+        # Histéresis con calibración heredada (head_pitch_deg=None): entre 0.85*0.052 y 0.052
+        legacy_cal = replace(cal, head_pitch_deg=None)
+        borderline_ratio = replace(upright, head_pitch_ratio=cal.head_pitch_ratio - 0.048)
+        ev_legacy_enter = evaluate_posture(
+            borderline_ratio, calibration=legacy_cal, sensitivity="normal"
+        )
+        self.assertTrue(ev_legacy_enter.is_good, ev_legacy_enter.issues)
+        ev_legacy_keep = evaluate_posture(
+            borderline_ratio,
+            calibration=legacy_cal,
+            sensitivity="normal",
+            active_issues=["Cuello extendido / mirando arriba"],
+        )
+        self.assertIn("Cuello extendido / mirando arriba", ev_legacy_keep.issues)
+
         # Sin calibración oblicua: pitch fuertemente negativo dispara aviso
         ev_uncal = evaluate_posture(looking_up, calibration=None, sensitivity="normal")
         self.assertIn("Cuello extendido / mirando arriba", ev_uncal.issues)
+
+    def test_oblique_real_looking_up_capture_geometry(self) -> None:
+        # Geometría real medida por MediaPipe en captura mirando arriba (~30° oblicua,
+        # oreja lejana ocluida 13 px más alta que la oreja cercana visible).
+        w, h = 480, 360
+        looking_up_real = extract_metrics(
+            make_frontal_landmarks(
+                nose=(200.8 / w, 126.1 / h),
+                left_eye=(232.5 / w, 111.6 / h),
+                right_eye=(203.6 / w, 106.5 / h),
+                left_ear=(268.9 / w, 134.9 / h),
+                right_ear=(219.4 / w, 121.8 / h),
+                left_shoulder=(347.7 / w, 272.1 / h),
+                right_shoulder=(150.0 / w, 261.4 / h),
+            ),
+            w,
+            h,
+        )
+        assert looking_up_real is not None
+        self.assertEqual(looking_up_real.mode, "oblicua")
+        self.assertLess(looking_up_real.head_pitch_deg, -6.5)
+
+        # Compatibilidad hacia atrás: JSON sin head_pitch_deg se carga como None
+        legacy_dict = {
+            "mode": "oblicua",
+            "facing_sign": -1,
+            "head_pitch_ratio": 0.0378,
+            "neck_angle_deg": -4.0,
+            "ear_height_ratio": 0.7256,
+            "nose_height_ratio": 0.6878,
+            "shoulder_tilt_deg": 7.9,
+            "head_tilt_deg": 1.1,
+        }
+        legacy_cal = CalibrationData.from_dict(legacy_dict)
+        self.assertIsNone(legacy_cal.head_pitch_deg)
+        for sens in ("alta", "media-alta", "normal"):
+            ev = evaluate_posture(looking_up_real, calibration=legacy_cal, sensitivity=sens)
+            self.assertIn("Cuello extendido / mirando arriba", ev.issues, sens)
+
+        # Calibración nueva con head_pitch_deg y roundtrip en JSON
+        new_cal = CalibrationData(
+            mode="oblicua",
+            facing_sign=-1,
+            head_pitch_ratio=0.0378,
+            head_pitch_deg=6.5,
+            neck_angle_deg=-4.0,
+            ear_height_ratio=0.7256,
+            nose_height_ratio=0.6878,
+            shoulder_tilt_deg=7.9,
+            head_tilt_deg=1.1,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "calibracion.json"
+            new_cal.save(p)
+            loaded = CalibrationData.load(p)
+            assert loaded is not None
+            self.assertAlmostEqual(loaded.head_pitch_deg, 6.5, places=5)
+        for sens in ("alta", "media-alta", "normal", "baja"):
+            ev = evaluate_posture(looking_up_real, calibration=new_cal, sensitivity=sens)
+            self.assertIn("Cuello extendido / mirando arriba", ev.issues, sens)
+
+        # Sin calibración
+        for sens in ("alta", "media-alta", "normal"):
+            ev = evaluate_posture(looking_up_real, calibration=None, sensitivity=sens)
+            self.assertIn("Cuello extendido / mirando arriba", ev.issues, sens)
 
     def test_frontal_looking_up_extension_detected(self) -> None:
         base_m = extract_metrics(make_frontal_landmarks(), 640, 480)

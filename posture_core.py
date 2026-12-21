@@ -169,6 +169,8 @@ class SensitivityPreset:
     uncal_head_pitch: float
     head_pitch_up_delta: float
     uncal_head_pitch_up: float
+    head_pitch_up_deg: float
+    uncal_head_pitch_up_deg: float
     shrug_neck_drop_pct: float
     single_shrug_drop_pct: float
     near_sh_ear_fwd_delta: float
@@ -190,8 +192,10 @@ PRESETS: dict[str, SensitivityPreset] = {
         oblique_uncal_neck_deg=16.0,
         head_pitch_delta=0.07,
         uncal_head_pitch=0.13,
-        head_pitch_up_delta=0.060,
-        uncal_head_pitch_up=0.070,
+        head_pitch_up_delta=0.036,
+        uncal_head_pitch_up=0.014,
+        head_pitch_up_deg=7.0,
+        uncal_head_pitch_up_deg=4.0,
         shrug_neck_drop_pct=0.055,
         single_shrug_drop_pct=0.065,
         near_sh_ear_fwd_delta=0.14,
@@ -211,8 +215,10 @@ PRESETS: dict[str, SensitivityPreset] = {
         oblique_uncal_neck_deg=18.0,
         head_pitch_delta=0.082,
         uncal_head_pitch=0.145,
-        head_pitch_up_delta=0.072,
-        uncal_head_pitch_up=0.085,
+        head_pitch_up_delta=0.044,
+        uncal_head_pitch_up=0.018,
+        head_pitch_up_deg=8.5,
+        uncal_head_pitch_up_deg=5.0,
         shrug_neck_drop_pct=0.065,
         single_shrug_drop_pct=0.075,
         near_sh_ear_fwd_delta=0.17,
@@ -232,8 +238,10 @@ PRESETS: dict[str, SensitivityPreset] = {
         oblique_uncal_neck_deg=20.0,
         head_pitch_delta=0.095,
         uncal_head_pitch=0.16,
-        head_pitch_up_delta=0.085,
-        uncal_head_pitch_up=0.100,
+        head_pitch_up_delta=0.052,
+        uncal_head_pitch_up=0.022,
+        head_pitch_up_deg=10.0,
+        uncal_head_pitch_up_deg=6.0,
         shrug_neck_drop_pct=0.075,
         single_shrug_drop_pct=0.088,
         near_sh_ear_fwd_delta=0.20,
@@ -253,8 +261,10 @@ PRESETS: dict[str, SensitivityPreset] = {
         oblique_uncal_neck_deg=25.0,
         head_pitch_delta=0.13,
         uncal_head_pitch=0.21,
-        head_pitch_up_delta=0.115,
-        uncal_head_pitch_up=0.140,
+        head_pitch_up_delta=0.072,
+        uncal_head_pitch_up=0.036,
+        head_pitch_up_deg=13.5,
+        uncal_head_pitch_up_deg=9.0,
         shrug_neck_drop_pct=0.10,
         single_shrug_drop_pct=0.115,
         near_sh_ear_fwd_delta=0.26,
@@ -278,6 +288,7 @@ class CalibrationData:
     cva_offset_deg: float = 0.0
     neck_angle_deg: float = 0.0
     head_pitch_ratio: float = 0.0
+    head_pitch_deg: Optional[float] = None
     facing_sign: int = 0
     yaw_asymmetry: float = 0.0
     left_neck_ratio: float = 0.0
@@ -301,7 +312,7 @@ class CalibrationData:
     shoulder_width_y_norm: float = 0.0
     near_shoulder_x_norm: float = 0.0
 
-    def to_dict(self) -> dict[str, float | int | str]:
+    def to_dict(self) -> dict[str, Optional[float | int | str]]:
         return asdict(self)
 
     @classmethod
@@ -309,6 +320,8 @@ class CalibrationData:
         mode = str(data.get("mode", "frontal"))
         if mode not in ("frontal", "oblicua", "lateral"):
             mode = "frontal"
+        raw_pitch_deg = data.get("head_pitch_deg")
+        head_pitch_deg = float(raw_pitch_deg) if raw_pitch_deg is not None else None
         return cls(
             mode=mode,
             nose_height_ratio=float(data.get("nose_height_ratio", 0.0)),
@@ -320,6 +333,7 @@ class CalibrationData:
             cva_offset_deg=float(data.get("cva_offset_deg", 0.0)),
             neck_angle_deg=float(data.get("neck_angle_deg", 0.0)),
             head_pitch_ratio=float(data.get("head_pitch_ratio", 0.0)),
+            head_pitch_deg=head_pitch_deg,
             facing_sign=int(data.get("facing_sign", 0)),
             yaw_asymmetry=float(data.get("yaw_asymmetry", 0.0)),
             left_neck_ratio=float(data.get("left_neck_ratio", 0.0)),
@@ -379,6 +393,7 @@ class PostureMetrics:
     cva_offset_deg: float = 0.0
     neck_angle_deg: float = 0.0
     head_pitch_ratio: float = 0.0
+    head_pitch_deg: float = 0.0
     yaw_asymmetry: float = 0.0
     facing_sign: int = 0
     left_neck_ratio: float = 0.0
@@ -603,6 +618,14 @@ def extract_metrics(
             math.atan2(cervical_x - shoulder_mid_x, max(1.0, shoulder_mid_y - cervical_y))
         )
         head_pitch_ratio = (nose[1] - cervical_y) / shoulder_width
+        if is_oblique and both_ears:
+            head_pitch_deg = math.degrees(
+                math.atan2(nose[1] - near_ear[1], max(10.0, abs(nose[0] - near_ear[0])))
+            )
+        else:
+            head_pitch_deg = math.degrees(
+                math.atan2(nose[1] - cervical_y, max(10.0, rigid_head_scale))
+            )
 
         nose_height_ratio = (shoulder_mid_y - nose[1]) / shoulder_width
         ear_height_ratio = (shoulder_mid_y - cervical_y) / shoulder_width
@@ -623,6 +646,7 @@ def extract_metrics(
             head_shift_ratio=head_shift_ratio,
             neck_angle_deg=neck_angle_deg,
             head_pitch_ratio=head_pitch_ratio,
+            head_pitch_deg=head_pitch_deg,
             yaw_asymmetry=yaw_asymmetry,
             facing_sign=facing_sign,
             left_neck_ratio=left_neck_ratio,
@@ -718,10 +742,14 @@ def _check_raised_shoulders(
 
     pitch_delta = metrics.head_pitch_ratio - calibration.head_pitch_ratio
     tilt_delta = abs(metrics.shoulder_tilt_deg - calibration.shoulder_tilt_deg)
-    level_head = (
-        pitch_delta <= thr.head_pitch_delta * 0.7
-        and -pitch_delta <= thr.head_pitch_up_delta * 0.7
-    )
+    if calibration.head_pitch_deg is not None and metrics.mode == "oblicua":
+        not_looking_up = (
+            calibration.head_pitch_deg - metrics.head_pitch_deg
+            <= thr.head_pitch_up_deg * 0.7
+        )
+    else:
+        not_looking_up = -pitch_delta <= thr.head_pitch_up_delta * 0.7
+    level_head = pitch_delta <= thr.head_pitch_delta * 0.7 and not_looking_up
 
     # Un hombro elevado asimétricamente (ej. hombro del ratón)
     one_raised = (
@@ -792,6 +820,7 @@ def evaluate_posture(
                 "cabeza_deg": round(metrics.head_tilt_deg, 1),
                 "cuello_ratio": round(metrics.ear_height_ratio, 2),
                 "inclinacion_cabeza": round(metrics.head_pitch_ratio, 2),
+                "pitch_deg": round(metrics.head_pitch_deg, 1),
             }
 
             s_fwd = hscale("Cabeza adelantada (cervical)")
@@ -806,10 +835,17 @@ def evaluate_posture(
                 issues.append("Cuello flexionado / mirando abajo")
 
             s_pitch_up = hscale("Cuello extendido / mirando arriba")
-            if (
-                calibration.head_pitch_ratio - metrics.head_pitch_ratio
-                > thr.head_pitch_up_delta * s_pitch_up
-            ):
+            if calibration.head_pitch_deg is not None:
+                looking_up = (
+                    calibration.head_pitch_deg - metrics.head_pitch_deg
+                    > thr.head_pitch_up_deg * s_pitch_up
+                )
+            else:
+                looking_up = (
+                    calibration.head_pitch_ratio - metrics.head_pitch_ratio
+                    > thr.head_pitch_up_delta * s_pitch_up
+                )
+            if looking_up:
                 issues.append("Cuello extendido / mirando arriba")
 
             has_sh_rel_cal = (
@@ -921,6 +957,7 @@ def evaluate_posture(
                 "cabeza_deg": round(metrics.head_tilt_deg, 1),
                 "cuello_ratio": round(metrics.ear_height_ratio, 2),
                 "inclinacion_cabeza": round(metrics.head_pitch_ratio, 2),
+                "pitch_deg": round(metrics.head_pitch_deg, 1),
             }
 
             if forward_angle > thr.oblique_uncal_neck_deg * hscale("Cabeza adelantada (cervical)"):
@@ -930,8 +967,8 @@ def evaluate_posture(
                 issues.append("Cuello flexionado / mirando abajo")
 
             if (
-                -metrics.head_pitch_ratio
-                > thr.uncal_head_pitch_up * hscale("Cuello extendido / mirando arriba")
+                -metrics.head_pitch_deg
+                > thr.uncal_head_pitch_up_deg * hscale("Cuello extendido / mirando arriba")
             ):
                 issues.append("Cuello extendido / mirando arriba")
 
@@ -1093,7 +1130,10 @@ def audit_calibration(cal: CalibrationData) -> list[str]:
                 warnings.append("Cuello algo adelantado al calibrar")
         if cal.head_pitch_ratio > 0.12:
             warnings.append("Mirada algo baja al calibrar")
-        elif cal.head_pitch_ratio < -0.08:
+        elif cal.mode == "oblicua" and cal.head_pitch_deg is not None:
+            if cal.head_pitch_deg < -5.0:
+                warnings.append("Cabeza algo levantada al calibrar")
+        elif cal.head_pitch_ratio < -0.025:
             warnings.append("Cabeza algo levantada al calibrar")
         if cal.mode == "frontal" and abs(cal.head_shift_ratio) > 0.16:
             warnings.append("Cabeza descentrada al calibrar")
@@ -1235,6 +1275,7 @@ class PostureMonitorState:
                 head_shift_ratio=_robust_center([m.head_shift_ratio for m in two_sh_samples]),
                 neck_angle_deg=_robust_center([m.neck_angle_deg for m in two_sh_samples]),
                 head_pitch_ratio=_robust_center([m.head_pitch_ratio for m in two_sh_samples]),
+                head_pitch_deg=_robust_center([m.head_pitch_deg for m in two_sh_samples]),
                 facing_sign=facing_sign,
                 yaw_asymmetry=mean_yaw,
                 left_neck_ratio=_robust_center([m.left_neck_ratio for m in two_sh_samples]),
@@ -1286,6 +1327,7 @@ class PostureMonitorState:
                 cva_offset_deg=metrics.cva_offset_deg,
                 neck_angle_deg=metrics.neck_angle_deg,
                 head_pitch_ratio=metrics.head_pitch_ratio,
+                head_pitch_deg=metrics.head_pitch_deg,
                 yaw_asymmetry=metrics.yaw_asymmetry,
                 facing_sign=metrics.facing_sign,
                 left_neck_ratio=metrics.left_neck_ratio,
@@ -1360,6 +1402,7 @@ class PostureMonitorState:
             cva_offset_deg=_blend(prev.cva_offset_deg, metrics.cva_offset_deg, a),
             neck_angle_deg=_blend(prev.neck_angle_deg, metrics.neck_angle_deg, a),
             head_pitch_ratio=_blend(prev.head_pitch_ratio, metrics.head_pitch_ratio, a),
+            head_pitch_deg=_blend(prev.head_pitch_deg, metrics.head_pitch_deg, a),
             yaw_asymmetry=_blend(prev.yaw_asymmetry, metrics.yaw_asymmetry, a),
             facing_sign=metrics.facing_sign,
             left_neck_ratio=_blend(prev.left_neck_ratio, metrics.left_neck_ratio, a),
