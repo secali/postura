@@ -11,6 +11,8 @@ from typing import Optional, Sequence
 import cv2
 import numpy as np
 
+from posture_core import PostureEvaluation
+
 BASE_DIR = Path(__file__).resolve().parent
 CAPTURES_DIR = BASE_DIR / "capturas"
 HISTORY_FILENAME = "historial.json"
@@ -108,6 +110,59 @@ def save_alert_capture(
 
     _write_history(captures_dir, kept)
     return entry
+
+
+@dataclass
+class WorstFrame:
+    """Fotograma con mayor desvío postural observado durante un episodio."""
+
+    frame_bgr: np.ndarray
+    landmarks: Optional[list[object]]
+    evaluation: PostureEvaluation
+    severity: float
+    is_bad_raw: bool
+
+
+class WorstFrameTracker:
+    """Mantiene en memoria únicamente el peor fotograma del episodio actual."""
+
+    def __init__(self) -> None:
+        self._best: Optional[WorstFrame] = None
+
+    def clear(self) -> None:
+        self._best = None
+
+    def observe(
+        self,
+        frame_bgr: np.ndarray,
+        landmarks: Optional[Sequence[object]],
+        evaluation: PostureEvaluation,
+    ) -> None:
+        is_bad_raw = not evaluation.is_good
+        candidate_key = (is_bad_raw, float(evaluation.severity))
+        if self._best is not None:
+            best_key = (self._best.is_bad_raw, self._best.severity)
+            if candidate_key <= best_key:
+                return
+        self._best = WorstFrame(
+            frame_bgr=frame_bgr.copy(),
+            landmarks=list(landmarks) if landmarks is not None else None,
+            evaluation=evaluation,
+            severity=float(evaluation.severity),
+            is_bad_raw=is_bad_raw,
+        )
+
+    def pop_best(
+        self,
+        fallback_frame: np.ndarray,
+        fallback_landmarks: Optional[Sequence[object]],
+        fallback_eval: PostureEvaluation,
+    ) -> tuple[np.ndarray, Optional[Sequence[object]], PostureEvaluation]:
+        best = self._best
+        self._best = None
+        if best is not None and best.is_bad_raw:
+            return (best.frame_bgr, best.landmarks, best.evaluation)
+        return (fallback_frame, fallback_landmarks, fallback_eval)
 
 
 def clear_captures(captures_dir: Path = CAPTURES_DIR) -> None:

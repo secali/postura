@@ -1489,6 +1489,95 @@ class PostureCoreTests(unittest.TestCase):
         finally:
             detector.close()
 
+    def test_worst_frame_tracker_picks_worst_bad_frame(self) -> None:
+        from captures import WorstFrameTracker
+        from posture_core import PostureEvaluation
+
+        tracker = WorstFrameTracker()
+        f_mild = np.full((10, 10, 3), 10, dtype=np.uint8)
+        f_worst = np.full((10, 10, 3), 200, dtype=np.uint8)
+        f_recover = np.full((10, 10, 3), 50, dtype=np.uint8)
+
+        ev_mild = PostureEvaluation(
+            is_good=False,
+            issues=["Cabeza adelantada (cervical)"],
+            severity=1.15,
+        )
+        ev_worst = PostureEvaluation(
+            is_good=False,
+            issues=["Cabeza adelantada (cervical)", "Hombros adelantados / encorvados"],
+            severity=1.85,
+        )
+        ev_recover = PostureEvaluation(is_good=True, issues=[], severity=0.45)
+
+        tracker.observe(f_mild, None, ev_mild)
+        tracker.observe(f_worst, None, ev_worst)
+        # Mutar el array original no debe afectar la copia guardada en el tracker
+        f_worst[:] = 0
+        # Un fotograma bueno posterior (por retraso de la EMA) no debe reemplazar al peor
+        tracker.observe(f_recover, None, ev_recover)
+
+        out_frame, out_lms, out_eval = tracker.pop_best(f_recover, None, ev_mild)
+        self.assertIsNone(out_lms)
+        self.assertEqual(int(out_frame[0, 0, 0]), 200)
+        self.assertEqual(out_eval.severity, 1.85)
+        self.assertEqual(out_eval.issues, ev_worst.issues)
+
+        # Tras pop_best el tracker queda limpio para la siguiente ventana de alerta
+        out_frame2, _, out_eval2 = tracker.pop_best(f_recover, None, ev_mild)
+        self.assertEqual(int(out_frame2[0, 0, 0]), 50)
+        self.assertEqual(out_eval2.issues, ev_mild.issues)
+
+    def test_worst_frame_tracker_fallback_when_only_good_raw(self) -> None:
+        from captures import WorstFrameTracker
+        from posture_core import PostureEvaluation
+
+        tracker = WorstFrameTracker()
+        f_good = np.full((8, 8, 3), 30, dtype=np.uint8)
+        f_alert = np.full((8, 8, 3), 90, dtype=np.uint8)
+        ev_good = PostureEvaluation(is_good=True, issues=[], severity=0.6)
+        ev_alert = PostureEvaluation(is_good=False, issues=["Cabeza inclinada lateralmente"], severity=1.05)
+
+        tracker.observe(f_good, None, ev_good)
+        out_frame, _, out_eval = tracker.pop_best(f_alert, None, ev_alert)
+        self.assertEqual(int(out_frame[0, 0, 0]), 90)
+        self.assertEqual(out_eval.issues, ev_alert.issues)
+
+        tracker.observe(f_alert, None, ev_alert)
+        tracker.clear()
+        out_frame2, _, _ = tracker.pop_best(f_good, None, ev_alert)
+        self.assertEqual(int(out_frame2[0, 0, 0]), 30)
+
+    def test_evaluation_severity_scales_with_deviation(self) -> None:
+        base_lms = make_frontal_landmarks()
+        base_m = extract_metrics(base_lms, 640, 480)
+        assert base_m is not None
+        cal = CalibrationData(
+            mode=base_m.mode,
+            shoulder_tilt_deg=base_m.shoulder_tilt_deg,
+            head_tilt_deg=base_m.head_tilt_deg,
+            ear_height_ratio=base_m.ear_height_ratio,
+            nose_height_ratio=base_m.nose_height_ratio,
+            eye_shoulder_ratio=base_m.eye_shoulder_ratio,
+            head_shift_ratio=base_m.head_shift_ratio,
+            head_pitch_ratio=base_m.head_pitch_ratio,
+        )
+        ev_ok = evaluate_posture(base_m, cal, "normal")
+        self.assertTrue(ev_ok.is_good)
+        self.assertLess(ev_ok.severity, 0.1)
+
+        mild_lms = make_frontal_landmarks(left_shoulder=(0.36, 0.56), right_shoulder=(0.64, 0.62))
+        bad_lms = make_frontal_landmarks(left_shoulder=(0.36, 0.53), right_shoulder=(0.64, 0.65))
+        mild_m = extract_metrics(mild_lms, 640, 480)
+        bad_m = extract_metrics(bad_lms, 640, 480)
+        assert mild_m is not None and bad_m is not None
+        ev_mild = evaluate_posture(mild_m, cal, "normal")
+        ev_bad = evaluate_posture(bad_m, cal, "normal")
+        self.assertFalse(ev_mild.is_good)
+        self.assertFalse(ev_bad.is_good)
+        self.assertGreater(ev_bad.severity, ev_mild.severity)
+        self.assertGreater(ev_mild.severity, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

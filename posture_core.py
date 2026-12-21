@@ -448,6 +448,7 @@ class PostureEvaluation:
     is_good: bool
     issues: list[str] = field(default_factory=list)
     summary: dict[str, float] = field(default_factory=dict)
+    severity: float = 0.0
 
 
 @dataclass
@@ -1097,7 +1098,17 @@ def evaluate_posture(
 
             _apply_combined_issues(issues, combo_factors, active)
 
-            return PostureEvaluation(is_good=len(issues) == 0, issues=issues, summary=summary)
+            severity = max((r for _, r in combo_factors), default=0.0)
+            if tensed_shoulders:
+                severity = max(severity, 1.0)
+            if thoracic_slump:
+                severity = max(severity, 1.0)
+            return PostureEvaluation(
+                is_good=len(issues) == 0,
+                issues=issues,
+                summary=summary,
+                severity=round(severity, 4),
+            )
 
         if metrics.mode == "oblicua" and not use_cal:
             sign = metrics.facing_sign if metrics.facing_sign != 0 else 1
@@ -1111,15 +1122,22 @@ def evaluate_posture(
                 "pitch_deg": round(metrics.head_pitch_deg, 1),
             }
 
+            sev_ratios: list[float] = []
+            if forward_angle > 0:
+                sev_ratios.append(forward_angle / thr.oblique_uncal_neck_deg)
             if forward_angle > thr.oblique_uncal_neck_deg * hscale("Cabeza adelantada (cervical)"):
                 issues.append("Cabeza adelantada (cervical)")
 
+            if metrics.head_pitch_deg > 0:
+                sev_ratios.append(metrics.head_pitch_deg / thr.uncal_head_pitch_down_deg)
             if (
                 metrics.head_pitch_deg
                 > thr.uncal_head_pitch_down_deg * hscale("Cuello flexionado / mirando abajo")
             ):
                 issues.append("Cuello flexionado / mirando abajo")
 
+            if -metrics.head_pitch_deg > 0:
+                sev_ratios.append(-metrics.head_pitch_deg / thr.uncal_head_pitch_up_deg)
             if (
                 -metrics.head_pitch_deg
                 > thr.uncal_head_pitch_up_deg * hscale("Cuello extendido / mirando arriba")
@@ -1132,6 +1150,9 @@ def evaluate_posture(
                 or metrics.nose_height_ratio < DEFAULT_MIN_NOSE_HEIGHT_RATIO / max(0.5, 2.0 - s_drop)
             ):
                 issues.append("Cuello caído o hombros encogidos")
+                ear_r = (DEFAULT_MIN_EAR_HEIGHT_RATIO - metrics.ear_height_ratio) / DEFAULT_MIN_EAR_HEIGHT_RATIO
+                nose_r = (DEFAULT_MIN_NOSE_HEIGHT_RATIO - metrics.nose_height_ratio) / DEFAULT_MIN_NOSE_HEIGHT_RATIO
+                sev_ratios.append(1.0 + max(0.0, ear_r, nose_r))
 
             persp_margin = (
                 abs(metrics.head_pitch_deg - 5.5) * 0.28
@@ -1139,13 +1160,22 @@ def evaluate_posture(
                 else 0.0
             )
             eff_head_tilt_thr = thr.head_tilt_deg + persp_margin
+            if abs(metrics.head_tilt_deg) > 0:
+                sev_ratios.append(abs(metrics.head_tilt_deg) / eff_head_tilt_thr)
             if abs(metrics.head_tilt_deg) > eff_head_tilt_thr * hscale("Cabeza inclinada lateralmente"):
                 issues.append("Cabeza inclinada lateralmente")
 
+            if abs(metrics.shoulder_tilt_deg) > 0:
+                sev_ratios.append(abs(metrics.shoulder_tilt_deg) / thr.shoulder_tilt_deg)
             if abs(metrics.shoulder_tilt_deg) > thr.shoulder_tilt_deg * hscale("Hombros desnivelados"):
                 issues.append("Hombros desnivelados")
 
-            return PostureEvaluation(is_good=len(issues) == 0, issues=issues, summary=summary)
+            return PostureEvaluation(
+                is_good=len(issues) == 0,
+                issues=issues,
+                summary=summary,
+                severity=round(max(sev_ratios, default=0.0), 4),
+            )
 
         summary = {
             "hombros_deg": round(metrics.shoulder_tilt_deg, 1),
@@ -1294,52 +1324,83 @@ def evaluate_posture(
             if sh_tilt_delta > 0:
                 combo_factors.append(("Hombros desnivelados", sh_tilt_delta / thr.shoulder_tilt_deg))
 
-            if (
-                abs(metrics.head_shift_ratio - calibration.head_shift_ratio)
-                > thr.head_shift_ratio * hscale("Cabeza desplazada a un lado")
-            ):
+            shift_delta = abs(metrics.head_shift_ratio - calibration.head_shift_ratio)
+            if shift_delta > thr.head_shift_ratio * hscale("Cabeza desplazada a un lado"):
                 issues.append("Cabeza desplazada a un lado")
+            if shift_delta > 0:
+                combo_factors.append(("Cabeza desplazada a un lado", shift_delta / thr.head_shift_ratio))
 
             _apply_combined_issues(issues, combo_factors, active)
+            severity = max((r for _, r in combo_factors), default=0.0)
+            if tensed_shoulders or thoracic_slump:
+                severity = max(severity, 1.0)
         else:
+            sev_ratios = []
             if (
                 metrics.ear_height_ratio < DEFAULT_MIN_EAR_HEIGHT_RATIO
                 or metrics.nose_height_ratio < DEFAULT_MIN_NOSE_HEIGHT_RATIO
             ):
                 issues.append("Cuello caído o hombros encogidos")
+                ear_r = (DEFAULT_MIN_EAR_HEIGHT_RATIO - metrics.ear_height_ratio) / DEFAULT_MIN_EAR_HEIGHT_RATIO
+                nose_r = (DEFAULT_MIN_NOSE_HEIGHT_RATIO - metrics.nose_height_ratio) / DEFAULT_MIN_NOSE_HEIGHT_RATIO
+                sev_ratios.append(1.0 + max(0.0, ear_r, nose_r))
 
+            if metrics.head_pitch_ratio > 0:
+                sev_ratios.append(metrics.head_pitch_ratio / thr.uncal_head_pitch)
             if metrics.head_pitch_ratio > thr.uncal_head_pitch * hscale("Cuello flexionado / mirando abajo"):
                 issues.append("Cuello flexionado / mirando abajo")
 
+            if -metrics.head_pitch_ratio > 0:
+                sev_ratios.append(-metrics.head_pitch_ratio / thr.uncal_head_pitch_up)
             if (
                 -metrics.head_pitch_ratio
                 > thr.uncal_head_pitch_up * hscale("Cuello extendido / mirando arriba")
             ):
                 issues.append("Cuello extendido / mirando arriba")
 
+            if abs(metrics.head_tilt_deg) > 0:
+                sev_ratios.append(abs(metrics.head_tilt_deg) / thr.head_tilt_deg)
             if abs(metrics.head_tilt_deg) > thr.head_tilt_deg * hscale("Cabeza inclinada lateralmente"):
                 issues.append("Cabeza inclinada lateralmente")
 
+            if abs(metrics.shoulder_tilt_deg) > 0:
+                sev_ratios.append(abs(metrics.shoulder_tilt_deg) / thr.shoulder_tilt_deg)
             if abs(metrics.shoulder_tilt_deg) > thr.shoulder_tilt_deg * hscale("Hombros desnivelados"):
                 issues.append("Hombros desnivelados")
 
+            if abs(metrics.head_shift_ratio) > 0:
+                sev_ratios.append(abs(metrics.head_shift_ratio) / thr.head_shift_ratio)
             if abs(metrics.head_shift_ratio) > thr.head_shift_ratio * hscale("Cabeza desplazada a un lado"):
                 issues.append("Cabeza desplazada a un lado")
+            severity = max(sev_ratios, default=0.0)
 
-        return PostureEvaluation(is_good=len(issues) == 0, issues=issues, summary=summary)
+        return PostureEvaluation(
+            is_good=len(issues) == 0,
+            issues=issues,
+            summary=summary,
+            severity=round(severity, 4),
+        )
 
     # Modo lateral
     use_cal = calibration is not None and calibration.mode == "lateral"
     summary = {"cervical_deg": round(metrics.cva_offset_deg, 1)}
     s_lat = hscale("Cuello adelantado (vista lateral)")
     if use_cal and calibration is not None:
-        if metrics.cva_offset_deg > calibration.cva_offset_deg + thr.cva_delta_deg * s_lat:
+        lat_delta = metrics.cva_offset_deg - calibration.cva_offset_deg
+        lat_sev = max(0.0, lat_delta / thr.cva_delta_deg)
+        if lat_delta > thr.cva_delta_deg * s_lat:
             issues.append("Cuello adelantado (vista lateral)")
     else:
+        lat_sev = max(0.0, metrics.cva_offset_deg / thr.cva_offset_deg)
         if metrics.cva_offset_deg > thr.cva_offset_deg * s_lat:
             issues.append("Cuello adelantado (vista lateral)")
 
-    return PostureEvaluation(is_good=len(issues) == 0, issues=issues, summary=summary)
+    return PostureEvaluation(
+        is_good=len(issues) == 0,
+        issues=issues,
+        summary=summary,
+        severity=round(lat_sev, 4),
+    )
 
 
 def audit_calibration(cal: CalibrationData) -> list[str]:
@@ -1441,6 +1502,10 @@ class PostureMonitorState:
         self._cal_active = True
         self._cal_end_ts = now + max(0.3, duration)
         self._cal_samples = []
+
+    @property
+    def neutral_anchor(self) -> Optional[tuple[float, float, float, float]]:
+        return self._neutral_anchor
 
     @property
     def is_calibrating(self) -> bool:

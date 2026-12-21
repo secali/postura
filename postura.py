@@ -27,6 +27,7 @@ from ai_reviewer import DEFAULT_AI_MODEL, AIReviewResult, review_frame_async
 from captures import (
     CAPTURES_DIR,
     CaptureEntry,
+    WorstFrameTracker,
     clear_captures,
     load_capture_history,
     save_alert_capture,
@@ -47,6 +48,7 @@ from posture_core import (
     PostureMetrics,
     PostureMonitorState,
     audit_calibration,
+    evaluate_posture,
     extract_metrics,
 )
 from tts_engine import play_alert_audio_async, speak_text_async
@@ -411,6 +413,31 @@ def draw_overlay(
     return canvas
 
 
+def _track_worst_frame(
+    tracker: WorstFrameTracker,
+    monitor: PostureMonitorState,
+    upd: object,
+    frame_bgr: np.ndarray,
+    landmarks: Optional[Sequence[object]],
+    metrics: Optional[PostureMetrics],
+) -> None:
+    """Actualiza el peor fotograma del episodio o limpia el búfer tras recuperarse."""
+    status = getattr(upd, "status", "")
+    bad_elapsed = float(getattr(upd, "bad_elapsed", 0.0))
+    evaluation = getattr(upd, "evaluation", None)
+    if status in ("advertencia", "alerta") and metrics is not None:
+        raw_eval = evaluate_posture(
+            metrics,
+            calibration=monitor.calibration,
+            sensitivity=monitor.sensitivity,
+            active_issues=evaluation.issues if evaluation is not None else None,
+            neutral_anchor=monitor.neutral_anchor,
+        )
+        tracker.observe(frame_bgr, landmarks, raw_eval)
+    elif status == "ok" and bad_elapsed == 0.0:
+        tracker.clear()
+
+
 def run_headless(args: argparse.Namespace) -> int:
     """Modo sin ventana gráfica: muestra estado en consola y envía avisos nativos."""
     calibration = CalibrationData.load(CALIBRATION_PATH)
@@ -425,6 +452,7 @@ def run_headless(args: argparse.Namespace) -> int:
     sel_model_path, sel_model_url = resolve_model(model_variant)
     ensure_model(sel_model_path, sel_model_url)
     detector = PostureDetector(sel_model_path)
+    worst_tracker = WorstFrameTracker()
     cap: Optional[cv2.VideoCapture] = None
     cam_idx = -1
     cam_name = ""
@@ -483,23 +511,27 @@ def run_headless(args: argparse.Namespace) -> int:
             h, w = frame.shape[:2]
             metrics = extract_metrics(landmarks, w, h)
             upd = monitor.update(metrics, now)
+            _track_worst_frame(worst_tracker, monitor, upd, frame, landmarks, metrics)
 
             if upd.should_alert and upd.evaluation:
+                cap_frame, cap_landmarks, cap_eval = worst_tracker.pop_best(
+                    frame, landmarks, upd.evaluation
+                )
                 alert_frame = draw_overlay(
-                    frame,
-                    landmarks,
-                    upd.evaluation,
+                    cap_frame,
+                    cap_landmarks,
+                    cap_eval,
                     "alerta",
                     calibration=monitor.calibration,
                 )
-                save_alert_capture(alert_frame, upd.evaluation.issues)
+                save_alert_capture(alert_frame, cap_eval.issues)
                 send_alert(
-                    upd.evaluation.issues,
+                    cap_eval.issues,
                     use_notify=not args.no_notify,
                     use_sound=args.sound and not args.no_sound,
                     use_voice=not args.no_voice,
                 )
-                print(f"[AVISO] {' | '.join(upd.evaluation.issues)}")
+                print(f"[AVISO] {' | '.join(cap_eval.issues)}")
 
             if upd.should_break_remind:
                 send_alert(
@@ -583,6 +615,7 @@ def run_gui(args: argparse.Namespace) -> int:
             self._cached_status: str = "sin_persona"
             self.captures: list[CaptureEntry] = load_capture_history()
             self.capture_idx: int = 0
+            self.worst_tracker = WorstFrameTracker()
 
             self.voice_var = tk.BooleanVar(value=not args.no_voice)
             self.sound_var = tk.BooleanVar(value=args.sound and not args.no_sound)
@@ -951,6 +984,7 @@ def run_gui(args: argparse.Namespace) -> int:
             if self.paused:
                 self.paused = False
                 self.pause_btn.configure(text="Pausar (P)")
+            self.worst_tracker.clear()
             self.cal_countdown_end = time.monotonic() + 2.0
             self._set_banner(
                 "#1f4f7a",
@@ -963,6 +997,7 @@ def run_gui(args: argparse.Namespace) -> int:
             if self.paused:
                 self.cal_countdown_end = None
                 self.monitor.reset_timers()
+                self.worst_tracker.clear()
                 self.pause_btn.configure(text="Reanudar (P)")
                 self._set_banner("#30363d", "En pausa", "Pulsa P o Reanudar para seguir.")
             else:
@@ -1343,6 +1378,14 @@ def run_gui(args: argparse.Namespace) -> int:
                             )
                     else:
                         upd = self.monitor.update(metrics, now)
+                        _track_worst_frame(
+                            self.worst_tracker,
+                            self.monitor,
+                            upd,
+                            frame,
+                            landmarks,
+                            metrics,
+                        )
                         self._cached_status = upd.status
                         self._cached_eval = upd.evaluation
                         if upd.metrics is not None and not self.monitor.calibration:
@@ -1373,20 +1416,23 @@ def run_gui(args: argparse.Namespace) -> int:
                             )
 
                         if upd.should_alert and upd.evaluation:
+                            cap_frame, cap_landmarks, cap_eval = self.worst_tracker.pop_best(
+                                frame, landmarks, upd.evaluation
+                            )
                             alert_frame = draw_overlay(
-                                frame,
-                                landmarks,
-                                upd.evaluation,
+                                cap_frame,
+                                cap_landmarks,
+                                cap_eval,
                                 "alerta",
                                 calibration=self.monitor.calibration,
                             )
-                            saved = save_alert_capture(alert_frame, upd.evaluation.issues)
+                            saved = save_alert_capture(alert_frame, cap_eval.issues)
                             if saved is not None:
                                 self.captures = load_capture_history()
                                 self.capture_idx = 0
                                 self._refresh_capture_panel()
                             send_alert(
-                                upd.evaluation.issues,
+                                cap_eval.issues,
                                 use_notify=self.notify_enabled,
                                 use_sound=self.sound_var.get(),
                                 use_voice=self.voice_var.get(),
