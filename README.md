@@ -4,10 +4,26 @@ Programa local y ligero que usa tu webcam, **MediaPipe Pose Landmarker (`full`)*
 
 Todo el procesamiento continuo ocurre en tu equipo; no se guarda ni se envía ninguna imagen durante la vigilancia normal. Solo si activas **Validar cal. con IA** o pulsas **Revisar con IA**, se envía una única captura puntual a Antigravity CLI (`agy`) y la foto temporal se borra inmediatamente.
 
+## Requisitos e instalación
+
+- **Sistema:** Linux con webcam accesible (`/dev/video*`) y Python 3.10+.
+- **Dependencias de Python** (instaladas en `.venv/`): `mediapipe`, `opencv-contrib-python`, `numpy`, `pillow` y `tkinter` (incluido en el paquete de sistema de Python para la interfaz gráfica).
+- **Modelos MediaPipe** en `models/` (no incluidos en el repo):
+  - `pose_landmarker_full.task` (por defecto)
+  - `pose_landmarker_lite.task` (opcional, con `--lite`)
+- **Notificaciones y voz (opcionales):**
+  - `notify-send` para notificaciones de escritorio.
+  - **Piper TTS** en `tts/piper/` y voz en español `tts/es_ES-davefx-medium.onnx` (+ `.onnx.json`) para avisos por voz local.
+- **Revisión puntual con IA (opcional):** [Antigravity CLI](https://antigravity.google) (`agy`).
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install mediapipe opencv-contrib-python numpy pillow
+```
+
 ## Ejecutar
 
 ```bash
-cd /var/home/PC/Proyectos/postura
 ./ejecutar.sh
 ```
 
@@ -58,6 +74,29 @@ cd /var/home/PC/Proyectos/postura
 - **Hombros desnivelados**
 - **Cabeza desplazada a un lado** (solo modo frontal)
 - **Cuello adelantado en vista lateral** (ángulo oreja–hombro respecto a la vertical)
+
+## Estructura del proyecto
+
+- [`postura.py`](postura.py): aplicación principal (GUI con Tkinter, bucle de webcam, notificaciones, bandeja de capturas y CLI).
+- [`posture_core.py`](posture_core.py): extracción de métricas con MediaPipe, Filtro 1€, calibración y evaluación postural con histéresis.
+- [`captures.py`](captures.py): guardado y rotación de capturas anotadas de avisos en `capturas/` (hasta 20 recientes).
+- [`tts_engine.py`](tts_engine.py): síntesis de voz local con Piper TTS y caché de audios en `tts/cache/`.
+- [`ai_reviewer.py`](ai_reviewer.py): integración puntual opcional con `agy` para revisión fisioterapéutica de una captura.
+- [`test_posture.py`](test_posture.py): pruebas unitarias e integración básica.
+- [`ejecutar.sh`](ejecutar.sh): script lanzador que usa el entorno virtual `.venv`.
+- [`openspec/`](openspec/): especificaciones vivas y cambios archivados (SDD).
+
+## Pruebas
+
+```bash
+.venv/bin/python -m unittest test_posture.py
+```
+
+## Privacidad
+
+- El análisis continuo con la webcam ocurre 100 % en local.
+- `calibracion.json`, `capturas/` y las imágenes temporales `.tmp_ai_review_*.jpg` están excluidos en [`.gitignore`](.gitignore).
+- Los modelos binarios (`models/*.task`) y el motor/voces de Piper (`tts/piper/`, `tts/*.onnx*`, `tts/cache/`) tampoco se versionan.
 
 ## Desarrollo guiado por especificaciones (OpenSpec)
 
