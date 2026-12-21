@@ -402,6 +402,69 @@ class CalibrationData:
 
 
 @dataclass
+class UserPreferences:
+    """Preferencias de usuario persistidas localmente en configuracion.json."""
+
+    voice: bool = True
+    sound: bool = False
+    ai_on_cal: bool = True
+    break_enabled: bool = True
+    sensitivity: str = "normal"
+    analysis_fps: float = 2.0
+    show_video: bool = True
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "UserPreferences":
+        raw_sens = str(data.get("sensitivity", "normal"))
+        sens = raw_sens if raw_sens in PRESETS else "normal"
+        try:
+            fps = float(data.get("analysis_fps", 2.0))
+        except (TypeError, ValueError):
+            fps = 2.0
+        if not math.isfinite(fps):
+            fps = 2.0
+        fps = min(15.0, max(0.5, fps))
+
+        def _bool(key: str, default: bool) -> bool:
+            val = data.get(key, default)
+            return val if isinstance(val, bool) else default
+
+        return cls(
+            voice=_bool("voice", True),
+            sound=_bool("sound", False),
+            ai_on_cal=_bool("ai_on_cal", True),
+            break_enabled=_bool("break_enabled", True),
+            sensitivity=sens,
+            analysis_fps=fps,
+            show_video=_bool("show_video", True),
+        )
+
+    def save(self, path: str | Path) -> None:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(self.to_dict(), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    @classmethod
+    def load(cls, path: str | Path) -> "UserPreferences":
+        target = Path(path)
+        if not target.is_file():
+            return cls()
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return cls()
+        if not isinstance(raw, dict):
+            return cls()
+        return cls.from_dict(raw)
+
+
+@dataclass
 class PostureMetrics:
     """Métricas geométricas normalizadas en píxeles."""
 
@@ -1501,6 +1564,12 @@ class PostureMonitorState:
     def start_calibration(self, now: float, duration: float = 1.5) -> None:
         self._cal_active = True
         self._cal_end_ts = now + max(0.3, duration)
+        self._cal_samples = []
+
+    def cancel_calibration(self) -> None:
+        """Cancela una calibración en curso conservando la referencia previa."""
+        self._cal_active = False
+        self._cal_end_ts = 0.0
         self._cal_samples = []
 
     @property

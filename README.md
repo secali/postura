@@ -40,9 +40,13 @@ python3 -m venv .venv
 
 ## Atajos de teclado
 
-- `C`: Calibrar postura erguida
-- `P`: Pausar / Reanudar
-- `Q` o `Esc`: Salir
+- `C`: Calibrar postura de referencia (o cancelar mientras calibra)
+- `P`: Pausar / Reanudar (o cancelar calibración si está en curso)
+- `V`: Ocultar / Mostrar vista previa de vídeo
+- `R`: Revisar postura ahora con IA
+- `←` / `→`: Navegar por las capturas de avisos (también dentro de **Ampliar**)
+- `Q` o `Esc`: Cerrar modal / cancelar calibración / salir
+- `Tab`: Navegar por los controles con foco visible
 
 ## Opciones de línea de comandos
 

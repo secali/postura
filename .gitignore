@@ -6,6 +6,7 @@ __pycache__/
 
 # Datos locales y capturas privadas en tiempo de ejecución
 calibracion.json
+configuracion.json
 capturas/
 .tmp_ai_review_*.jpg
 

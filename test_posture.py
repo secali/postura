@@ -1578,6 +1578,76 @@ class PostureCoreTests(unittest.TestCase):
         self.assertGreater(ev_bad.severity, ev_mild.severity)
         self.assertGreater(ev_mild.severity, 1.0)
 
+    def test_cancel_calibration_preserves_previous_reference(self) -> None:
+        base_lms = make_frontal_landmarks()
+        base_m = extract_metrics(base_lms, 640, 480)
+        assert base_m is not None
+        cal = CalibrationData(
+            mode=base_m.mode,
+            shoulder_tilt_deg=1.5,
+            head_tilt_deg=0.5,
+            ear_height_ratio=base_m.ear_height_ratio,
+            nose_height_ratio=base_m.nose_height_ratio,
+            eye_shoulder_ratio=base_m.eye_shoulder_ratio,
+            head_shift_ratio=base_m.head_shift_ratio,
+            head_pitch_ratio=base_m.head_pitch_ratio,
+        )
+        state = PostureMonitorState(calibration=cal)
+        state.start_calibration(10.0, duration=2.0)
+        state.add_calibration_sample(base_m)
+        self.assertTrue(state.is_calibrating)
+        state.cancel_calibration()
+        self.assertFalse(state.is_calibrating)
+        self.assertIs(state.calibration, cal)
+        self.assertEqual(state.calibration.shoulder_tilt_deg, 1.5)
+
+    def test_user_preferences_roundtrip_and_sanitization(self) -> None:
+        from postura import parse_args
+        from posture_core import UserPreferences
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "configuracion.json"
+            # Archivo inexistente -> valores por defecto
+            dflt = UserPreferences.load(path)
+            self.assertTrue(dflt.voice)
+            self.assertFalse(dflt.sound)
+            self.assertEqual(dflt.sensitivity, "normal")
+
+            prefs = UserPreferences(
+                voice=False,
+                sound=True,
+                ai_on_cal=False,
+                break_enabled=False,
+                sensitivity="alta",
+                analysis_fps=3.0,
+                show_video=False,
+            )
+            prefs.save(path)
+            loaded = UserPreferences.load(path)
+            self.assertEqual(loaded, prefs)
+
+            # Archivo corrupto o valores inválidos -> fallback seguro
+            path.write_text("{corrupto", encoding="utf-8")
+            self.assertEqual(UserPreferences.load(path), UserPreferences())
+
+            bad = UserPreferences.from_dict(
+                {
+                    "voice": "no",
+                    "sensitivity": "inventada",
+                    "analysis_fps": 99.0,
+                    "show_video": 123,
+                }
+            )
+            self.assertTrue(bad.voice)
+            self.assertEqual(bad.sensitivity, "normal")
+            self.assertEqual(bad.analysis_fps, 15.0)
+            self.assertTrue(bad.show_video)
+
+        ns = parse_args(["--sensitivity=alta", "--no-voice"])
+        self.assertIn("--sensitivity", ns._cli_flags)
+        self.assertIn("--no-voice", ns._cli_flags)
+        self.assertNotIn("--sound", ns._cli_flags)
+
 
 if __name__ == "__main__":
     unittest.main()
