@@ -40,7 +40,7 @@ The system SHALL accumulate bad posture time in `PostureMonitorState` with defau
 
 ### Requirement: Recordatorio de pausa activa
 
-The system SHALL emit `should_break_remind = True` when continuous seated time reaches `break_interval_seconds` (default `1800.0` s = 30 min) and SHALL reset the seated timer only after an absence of at least `break_reset_absence_seconds` (default `45.0` s).
+The system SHALL emit `should_break_remind = True` when continuous seated time reaches `break_interval_seconds` (default `2400.0` s = 40 min) and SHALL reset the seated timer only after an absence of at least `break_reset_absence_seconds` (default `45.0` s).
 
 #### Scenario: Ausencia breve vs ausencia larga
 - **WHEN** el usuario se ausenta 10 s frente a 50 s

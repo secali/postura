@@ -1386,7 +1386,7 @@ class PostureMonitorState:
         ema_alpha: float = 0.35,
         sensitivity: str = "normal",
         calibration: Optional[CalibrationData] = None,
-        break_interval_seconds: float = 1800.0,
+        break_interval_seconds: float = 2400.0,
         break_reset_absence_seconds: float = 45.0,
     ) -> None:
         self.grace_seconds = max(0.5, float(grace_seconds))

@@ -16,7 +16,7 @@ cd /var/home/PC/Proyectos/postura
 1. Siéntate cómodo y apoyado en el respaldo, con los brazos sobre teclado/ratón, hombros sueltos y mirando a tu monitor.
 2. Pulsa **Calibrar (C)**: tras 2 s guardará tu referencia en `calibracion.json`, hará una comprobación rápida local y (si tienes marcada **Validar cal. con IA**) pedirá a `agy` una valoración fisioterapéutica de esa captura.
 3. Si mantienes una mala postura sostenida durante más de **30 s** seguidos, recibirás una notificación (`notify-send`) y un aviso por voz natural (por ejemplo: *"Tienes los hombros adelantados, llévalos atrás."*). Los audios se cachean en `tts/cache/`.
-4. Cada **30 min** sentado sin levantarte recibirás un recordatorio suave de **pausa activa** (se reinicia automáticamente si te levantas ~45 s; puedes activarlo/desactivarlo con la casilla **Pausa 30m**). Al minimizar la ventana, la vista previa se pausa sola para bajar el consumo al mínimo.
+4. Cada **40 min** sentado sin levantarte recibirás un recordatorio suave de **pausa activa** (se reinicia automáticamente si te levantas ~45 s; puedes activarlo/desactivarlo con la casilla **Pausa 40m**). Al minimizar la ventana, la vista previa se pausa sola para bajar el consumo al mínimo.
 5. Cada vez que salta un aviso de mala postura, se guarda automáticamente una **captura anotada** en `capturas/` (hasta las 20 más recientes) y puedes verla en el panel lateral **Capturas de avisos** (`◀` / `▶`, **Ampliar**, **Limpiar**).
 6. Usa **Revisar con IA** en cualquier momento para una valoración puntual, o **Probar aviso** para escuchar la voz.
 
@@ -35,7 +35,7 @@ cd /var/home/PC/Proyectos/postura
 ./ejecutar.sh --analysis-fps 2        # Análisis MediaPipe por segundo (defecto: 2 FPS; vista previa ~10 FPS, pausada al minimizar)
 ./ejecutar.sh --grace 30              # Segundos antes de avisar (defecto: 30)
 ./ejecutar.sh --cooldown 60           # Segundos entre avisos (defecto: 60)
-./ejecutar.sh --break-minutes 30      # Recordatorio de pausa activa (0 desactiva; defecto: 30)
+./ejecutar.sh --break-minutes 40      # Recordatorio de pausa activa (0 desactiva; defecto: 40)
 ./ejecutar.sh --lite                  # Usar modelo lite en vez de full
 ./ejecutar.sh --ai-model gemini-4-hydrogen-low  # Modelo de agy para revisión IA
 ./ejecutar.sh --no-voice              # Desactivar voz Piper TTS

@@ -675,6 +675,7 @@ class PostureCoreTests(unittest.TestCase):
         neutral_deg = CalibrationData(mode="oblicua", head_pitch_deg=5.0, head_pitch_ratio=0.04)
         self.assertNotIn("Cabeza algo levantada al calibrar", audit_calibration(neutral_deg))
 
+        self.assertEqual(PostureMonitorState().break_interval_seconds, 2400.0)
         good = extract_metrics(make_frontal_landmarks(), 640, 480)
         mon = PostureMonitorState(
             break_interval_seconds=100.0,

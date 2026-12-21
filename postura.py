@@ -831,7 +831,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 variable=self.ai_on_cal_var,
                 **chk_style,
             ).pack(side="left", padx=(8, 0))
-            break_lbl = f"Pausa {int(self.break_minutes) if self.break_minutes > 0 else 30}m"
+            break_lbl = f"Pausa {int(self.break_minutes) if self.break_minutes > 0 else 40}m"
             tk.Checkbutton(
                 options,
                 text=break_lbl,
@@ -1072,7 +1072,7 @@ def run_gui(args: argparse.Namespace) -> int:
             ).pack(padx=10, pady=(0, 10))
 
         def toggle_break_reminder(self) -> None:
-            mins = self.break_minutes if self.break_minutes > 0 else 30.0
+            mins = self.break_minutes if self.break_minutes > 0 else 40.0
             self.monitor.break_interval_seconds = mins * 60.0 if self.break_var.get() else 0.0
 
         def _set_ai_box(self, bg_color: str, fg_color: str, text: str) -> None:
@@ -1464,8 +1464,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--break-minutes",
         type=float,
-        default=30.0,
-        help="Minutos sentado sin levantarse antes de sugerir pausa activa (0 desactiva; defecto: 30).",
+        default=40.0,
+        help="Minutos sentado sin levantarse antes de sugerir pausa activa (0 desactiva; defecto: 40).",
     )
     parser.add_argument(
         "--ai-model",
