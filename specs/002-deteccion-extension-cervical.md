@@ -1,6 +1,6 @@
 # Spec 002: Detección de cuello extendido / mirando arriba
 
-- **Estado:** Aprobada
+- **Estado:** Implementada
 - **Fecha:** 2026-12-21
 - **Módulos afectados:** `posture_core.py`, `tts_engine.py`, `postura.py`, `ai_reviewer.py`, `README.md`, `test_posture.py`
 

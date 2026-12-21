@@ -50,7 +50,12 @@ cd /var/home/PC/Proyectos/postura
 - **Cuello caído o hombros encogidos** (pérdida de altura orejas/nariz respecto a hombros)
 - **Cabeza adelantada (cervical)** (en vista oblicua ~30° y frontal con calibración)
 - **Cuello flexionado / mirando abajo**
+- **Cuello extendido / mirando arriba** (extensión cervical sostenida por mirada o barbilla demasiado elevada)
 - **Cabeza inclinada lateralmente**
 - **Hombros desnivelados**
 - **Cabeza desplazada a un lado** (solo modo frontal)
 - **Cuello adelantado en vista lateral** (ángulo oreja–hombro respecto a la vertical)
+
+## Desarrollo guiado por especificaciones (SDD)
+
+Los cambios funcionales y de ergonomía se especifican primero en [specs/README.md](specs/README.md) antes de implementarse y verificarse con la suite de pruebas (`unittest`).

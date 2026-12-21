@@ -22,6 +22,7 @@ SPOKEN_ISSUE_MAP: dict[str, str] = {
     "Cabeza adelantada (cervical)": "Tienes la cabeza adelantada",
     "Cabeza adelantada hacia la pantalla": "Tienes la cabeza adelantada hacia la pantalla",
     "Cuello flexionado / mirando abajo": "Estás mirando hacia abajo, levanta el cuello",
+    "Cuello extendido / mirando arriba": "Tienes la cabeza muy levantada, baja ligeramente la mirada",
     "Cuello caído o hombros encogidos": "Tienes la espalda o el cuello hundidos, enderézate",
     "Cabeza inclinada lateralmente": "Tienes la cabeza inclinada hacia un lado",
     "Hombros desnivelados": "Tienes los hombros desnivelados",

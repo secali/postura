@@ -167,6 +167,8 @@ class SensitivityPreset:
     oblique_uncal_neck_deg: float
     head_pitch_delta: float
     uncal_head_pitch: float
+    head_pitch_up_delta: float
+    uncal_head_pitch_up: float
     shrug_neck_drop_pct: float
     single_shrug_drop_pct: float
     near_sh_ear_fwd_delta: float
@@ -188,6 +190,8 @@ PRESETS: dict[str, SensitivityPreset] = {
         oblique_uncal_neck_deg=16.0,
         head_pitch_delta=0.07,
         uncal_head_pitch=0.13,
+        head_pitch_up_delta=0.060,
+        uncal_head_pitch_up=0.070,
         shrug_neck_drop_pct=0.055,
         single_shrug_drop_pct=0.065,
         near_sh_ear_fwd_delta=0.14,
@@ -207,6 +211,8 @@ PRESETS: dict[str, SensitivityPreset] = {
         oblique_uncal_neck_deg=18.0,
         head_pitch_delta=0.082,
         uncal_head_pitch=0.145,
+        head_pitch_up_delta=0.072,
+        uncal_head_pitch_up=0.085,
         shrug_neck_drop_pct=0.065,
         single_shrug_drop_pct=0.075,
         near_sh_ear_fwd_delta=0.17,
@@ -226,6 +232,8 @@ PRESETS: dict[str, SensitivityPreset] = {
         oblique_uncal_neck_deg=20.0,
         head_pitch_delta=0.095,
         uncal_head_pitch=0.16,
+        head_pitch_up_delta=0.085,
+        uncal_head_pitch_up=0.100,
         shrug_neck_drop_pct=0.075,
         single_shrug_drop_pct=0.088,
         near_sh_ear_fwd_delta=0.20,
@@ -245,6 +253,8 @@ PRESETS: dict[str, SensitivityPreset] = {
         oblique_uncal_neck_deg=25.0,
         head_pitch_delta=0.13,
         uncal_head_pitch=0.21,
+        head_pitch_up_delta=0.115,
+        uncal_head_pitch_up=0.140,
         shrug_neck_drop_pct=0.10,
         single_shrug_drop_pct=0.115,
         near_sh_ear_fwd_delta=0.26,
@@ -708,7 +718,10 @@ def _check_raised_shoulders(
 
     pitch_delta = metrics.head_pitch_ratio - calibration.head_pitch_ratio
     tilt_delta = abs(metrics.shoulder_tilt_deg - calibration.shoulder_tilt_deg)
-    level_head = pitch_delta <= thr.head_pitch_delta * 0.7
+    level_head = (
+        pitch_delta <= thr.head_pitch_delta * 0.7
+        and -pitch_delta <= thr.head_pitch_up_delta * 0.7
+    )
 
     # Un hombro elevado asimétricamente (ej. hombro del ratón)
     one_raised = (
@@ -791,6 +804,13 @@ def evaluate_posture(
             s_pitch = hscale("Cuello flexionado / mirando abajo")
             if metrics.head_pitch_ratio - calibration.head_pitch_ratio > thr.head_pitch_delta * s_pitch:
                 issues.append("Cuello flexionado / mirando abajo")
+
+            s_pitch_up = hscale("Cuello extendido / mirando arriba")
+            if (
+                calibration.head_pitch_ratio - metrics.head_pitch_ratio
+                > thr.head_pitch_up_delta * s_pitch_up
+            ):
+                issues.append("Cuello extendido / mirando arriba")
 
             has_sh_rel_cal = (
                 calibration.left_neck_ratio > 0 and calibration.right_neck_ratio > 0
@@ -909,6 +929,12 @@ def evaluate_posture(
             if metrics.head_pitch_ratio > thr.uncal_head_pitch * hscale("Cuello flexionado / mirando abajo"):
                 issues.append("Cuello flexionado / mirando abajo")
 
+            if (
+                -metrics.head_pitch_ratio
+                > thr.uncal_head_pitch_up * hscale("Cuello extendido / mirando arriba")
+            ):
+                issues.append("Cuello extendido / mirando arriba")
+
             s_drop = hscale("Cuello caído o hombros encogidos")
             if (
                 metrics.ear_height_ratio < DEFAULT_MIN_EAR_HEIGHT_RATIO / max(0.5, 2.0 - s_drop)
@@ -931,6 +957,7 @@ def evaluate_posture(
             "nariz_ratio": round(metrics.nose_height_ratio, 2),
             "ojos_hombro": round(metrics.eye_shoulder_ratio, 2),
             "desplazamiento": round(metrics.head_shift_ratio, 2),
+            "inclinacion_cabeza": round(metrics.head_pitch_ratio, 2),
         }
 
         if use_cal and calibration is not None:
@@ -990,6 +1017,13 @@ def evaluate_posture(
             if metrics.head_pitch_ratio - calibration.head_pitch_ratio > thr.head_pitch_delta * s_pitch:
                 issues.append("Cuello flexionado / mirando abajo")
 
+            s_pitch_up = hscale("Cuello extendido / mirando arriba")
+            if (
+                calibration.head_pitch_ratio - metrics.head_pitch_ratio
+                > thr.head_pitch_up_delta * s_pitch_up
+            ):
+                issues.append("Cuello extendido / mirando arriba")
+
             if abs(metrics.head_tilt_deg - calibration.head_tilt_deg) > thr.head_tilt_deg * hscale("Cabeza inclinada lateralmente"):
                 issues.append("Cabeza inclinada lateralmente")
 
@@ -1013,6 +1047,12 @@ def evaluate_posture(
 
             if metrics.head_pitch_ratio > thr.uncal_head_pitch * hscale("Cuello flexionado / mirando abajo"):
                 issues.append("Cuello flexionado / mirando abajo")
+
+            if (
+                -metrics.head_pitch_ratio
+                > thr.uncal_head_pitch_up * hscale("Cuello extendido / mirando arriba")
+            ):
+                issues.append("Cuello extendido / mirando arriba")
 
             if abs(metrics.head_tilt_deg) > thr.head_tilt_deg * hscale("Cabeza inclinada lateralmente"):
                 issues.append("Cabeza inclinada lateralmente")
@@ -1053,6 +1093,8 @@ def audit_calibration(cal: CalibrationData) -> list[str]:
                 warnings.append("Cuello algo adelantado al calibrar")
         if cal.head_pitch_ratio > 0.12:
             warnings.append("Mirada algo baja al calibrar")
+        elif cal.head_pitch_ratio < -0.08:
+            warnings.append("Cabeza algo levantada al calibrar")
         if cal.mode == "frontal" and abs(cal.head_shift_ratio) > 0.16:
             warnings.append("Cabeza descentrada al calibrar")
     elif cal.mode == "lateral":

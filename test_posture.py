@@ -668,6 +668,9 @@ class PostureCoreTests(unittest.TestCase):
         self.assertIn("Cuello algo adelantado al calibrar", warns)
         self.assertIn("Mirada algo baja al calibrar", warns)
 
+        up_cal = CalibrationData(mode="oblicua", head_pitch_ratio=-0.10)
+        self.assertIn("Cabeza algo levantada al calibrar", audit_calibration(up_cal))
+
         good = extract_metrics(make_frontal_landmarks(), 640, 480)
         mon = PostureMonitorState(
             break_interval_seconds=100.0,
@@ -958,6 +961,10 @@ class PostureCoreTests(unittest.TestCase):
             "Tienes los hombros adelantados, llévalos atrás.",
         )
         self.assertEqual(
+            format_spoken_message(["Cuello extendido / mirando arriba"]),
+            "Tienes la cabeza muy levantada, baja ligeramente la mirada.",
+        )
+        self.assertEqual(
             format_spoken_message(
                 [
                     "Hombros tensos / subidos",
@@ -1005,6 +1012,107 @@ class PostureCoreTests(unittest.TestCase):
                 self.assertTrue(ok)
                 self.assertTrue(mock_play.called)
             self.assertEqual(list(cache.iterdir()), [])
+
+    def test_oblique_looking_up_extension_detected_and_hysteresis(self) -> None:
+        from dataclasses import replace
+
+        upright = extract_metrics(
+            make_frontal_landmarks(
+                nose=(0.380, 0.469),
+                left_eye=(0.448, 0.407),
+                right_eye=(0.367, 0.407),
+                left_ear=(0.517, 0.445),
+                right_ear=(0.365, 0.435),
+                left_shoulder=(0.709, 0.892),
+                right_shoulder=(0.275, 0.876),
+            ),
+            476,
+            330,
+        )
+        assert upright is not None
+        mon = PostureMonitorState()
+        mon.start_calibration(now=0.0, duration=1.0)
+        mon.add_calibration_sample(upright)
+        cal = mon.finish_calibration()
+        assert cal is not None
+
+        # Postura neutra sin avisos
+        self.assertTrue(evaluate_posture(upright, calibration=cal, sensitivity="normal").is_good)
+
+        # Cabeza claramente levantada (nariz arriba respecto a orejas)
+        looking_up = extract_metrics(
+            make_frontal_landmarks(
+                nose=(0.380, 0.365),
+                left_eye=(0.448, 0.345),
+                right_eye=(0.367, 0.345),
+                left_ear=(0.517, 0.445),
+                right_ear=(0.365, 0.435),
+                left_shoulder=(0.709, 0.892),
+                right_shoulder=(0.275, 0.876),
+            ),
+            476,
+            330,
+        )
+        assert looking_up is not None
+        ev_up = evaluate_posture(looking_up, calibration=cal, sensitivity="normal")
+        self.assertFalse(ev_up.is_good)
+        self.assertIn("Cuello extendido / mirando arriba", ev_up.issues)
+        self.assertNotIn("Hombros tensos / subidos", ev_up.issues)
+        self.assertNotIn("Cuello flexionado / mirando abajo", ev_up.issues)
+
+        # Histéresis: delta entre 0.85 * 0.085 (0.07225) y 0.085 -> solo se mantiene si ya estaba activo
+        borderline = replace(upright, head_pitch_ratio=cal.head_pitch_ratio - 0.078)
+        ev_enter = evaluate_posture(borderline, calibration=cal, sensitivity="normal")
+        self.assertTrue(ev_enter.is_good, ev_enter.issues)
+        ev_keep = evaluate_posture(
+            borderline,
+            calibration=cal,
+            sensitivity="normal",
+            active_issues=["Cuello extendido / mirando arriba"],
+        )
+        self.assertIn("Cuello extendido / mirando arriba", ev_keep.issues)
+
+        # Sin calibración oblicua: pitch fuertemente negativo dispara aviso
+        ev_uncal = evaluate_posture(looking_up, calibration=None, sensitivity="normal")
+        self.assertIn("Cuello extendido / mirando arriba", ev_uncal.issues)
+
+    def test_frontal_looking_up_extension_detected(self) -> None:
+        base_m = extract_metrics(make_frontal_landmarks(), 640, 480)
+        assert base_m is not None
+        mon = PostureMonitorState()
+        mon.start_calibration(now=0.0, duration=1.0)
+        mon.add_calibration_sample(base_m)
+        cal = mon.finish_calibration()
+        assert cal is not None
+
+        # Ligero movimiento dentro de tolerancia -> sin aviso, y summary expone inclinacion_cabeza
+        slight_up = extract_metrics(
+            make_frontal_landmarks(nose=(0.50, 0.34)),
+            640,
+            480,
+        )
+        assert slight_up is not None
+        ev_ok = evaluate_posture(slight_up, calibration=cal, sensitivity="normal")
+        self.assertTrue(ev_ok.is_good, ev_ok.issues)
+        self.assertIn("inclinacion_cabeza", ev_ok.summary)
+
+        # Nariz claramente elevada sobre la línea de las orejas (calibrado y sin calibrar)
+        looking_up = extract_metrics(
+            make_frontal_landmarks(
+                nose=(0.50, 0.25),
+                left_eye=(0.46, 0.24),
+                right_eye=(0.54, 0.24),
+            ),
+            640,
+            480,
+        )
+        assert looking_up is not None
+        ev_cal = evaluate_posture(looking_up, calibration=cal, sensitivity="normal")
+        self.assertIn("Cuello extendido / mirando arriba", ev_cal.issues)
+        self.assertIn("inclinacion_cabeza", ev_cal.summary)
+
+        ev_uncal = evaluate_posture(looking_up, calibration=None, sensitivity="normal")
+        self.assertIn("Cuello extendido / mirando arriba", ev_uncal.issues)
 
     def test_ppm_and_detector_integration(self) -> None:
         from postura import MODEL_PATH, PostureDetector, ppm_from_rgb

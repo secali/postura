@@ -1089,14 +1089,14 @@ def run_gui(args: argparse.Namespace) -> int:
                     f"hombros={m.shoulder_tilt_deg:.1f}°, "
                     f"cabeza={m.head_tilt_deg:.1f}°, "
                     f"cuello_ratio={m.ear_height_ratio:.2f}, "
-                    f"mirada_abajo={m.head_pitch_ratio:.2f}"
+                    f"inclinacion_mirada={m.head_pitch_ratio:+.2f} (+abajo/-arriba)"
                 )
             elif m.mode == "frontal":
                 summary = (
                     f"hombros={m.shoulder_tilt_deg:.1f}°, "
                     f"cabeza={m.head_tilt_deg:.1f}°, "
                     f"cuello_ratio={m.ear_height_ratio:.2f}, "
-                    f"mirada_abajo={m.head_pitch_ratio:.2f}"
+                    f"inclinacion_mirada={m.head_pitch_ratio:+.2f} (+abajo/-arriba)"
                 )
             else:
                 summary = f"cervical_lateral={m.cva_offset_deg:.1f}°"
