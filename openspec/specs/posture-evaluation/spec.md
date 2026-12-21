@@ -91,3 +91,11 @@ The system SHALL evaluate orthogonal normalized posture ratios (`value / thresho
 #### Scenario: Un único desvío moderado aislado
 - **WHEN** únicamente el hombro cae ~4.8° y el resto de métricas están en rango neutro
 - **THEN** el evaluador mantiene `is_good = True` para evitar alertas innecesarias
+
+### Requirement: Puntuación de severidad normalizada
+
+The system SHALL return a non-negative `severity` ratio (`value / threshold`, rounded to 4 decimals) on every `PostureEvaluation` across `oblicua`, `frontal`, and `lateral` modes (calibrated and uncalibrated) so downstream monitoring can rank frames objectively by deviation magnitude.
+
+#### Scenario: Escalado monotónico de severidad
+- **WHEN** se evalúan una postura neutra, un desvío leve de hombros y un desvío más marcado en modo frontal calibrado
+- **THEN** `severity` es `< 0.1` en postura neutra, `> 1.0` en desvío leve y estrictamente mayor en el desvío marcado

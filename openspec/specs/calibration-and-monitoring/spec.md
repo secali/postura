@@ -45,3 +45,31 @@ The system SHALL emit `should_break_remind = True` when continuous seated time r
 #### Scenario: Ausencia breve vs ausencia larga
 - **WHEN** el usuario se ausenta 10 s frente a 50 s
 - **THEN** la ausencia de 10 s conserva el tiempo sentado acumulado y la de 50 s lo reinicia
+
+### Requirement: Cancelación segura de calibración en curso
+
+The system SHALL expose `PostureMonitorState.cancel_calibration()` so cancelling a calibration countdown or capture aborts sample collection and MUST preserve the previous `CalibrationData` reference without overwriting `calibracion.json`.
+
+#### Scenario: Cancelación durante la captura
+- **WHEN** se inicia una calibración con una referencia previa cargada y se llama a `cancel_calibration()`
+- **THEN** `is_calibrating` pasa a `False` y `calibration` conserva exactamente la referencia anterior
+
+### Requirement: Persistencia de preferencias de usuario
+
+The system SHALL persist GUI preferences (`voice`, `sound`, `ai_on_cal`, `break_enabled`, `sensitivity`, `analysis_fps`, `show_video`) locally in `configuracion.json` (excluded from Git) via `UserPreferences`, clamping `analysis_fps` to `[0.5, 15.0]` and sanitizing invalid or corrupt values to safe defaults. Explicit CLI flags passed to `parse_args` MUST override the corresponding saved preferences without discarding the rest.
+
+#### Scenario: Persistencia y saneamiento de preferencias
+- **WHEN** se guarda un `UserPreferences` válido y posteriormente se carga desde disco, o se lee un archivo corrupto o con valores fuera de rango
+- **THEN** el caso válido recupera exactamente las preferencias guardadas, un archivo corrupto devuelve valores por defecto seguros y `analysis_fps` se recorta al rango `[0.5, 15.0]`
+
+#### Scenario: Prioridad de flags explícitos en CLI
+- **WHEN** `parse_args` recibe `["--sensitivity=alta", "--no-voice"]`
+- **THEN** `_cli_flags` contiene `"--sensitivity"` y `"--no-voice"`, pero no `"--sound"`, permitiendo que las opciones no especificadas se tomen de `configuracion.json`
+
+### Requirement: Interfaz gráfica accesible basada en las 11 heurísticas
+
+The Tkinter GUI (`postura.py`) SHALL implement: status progress bar and live seated-time badge; non-color symbol prefixes (`✓`, `⚠`, `!`, `●`, `○`, `⏸`) with WCAG AA contrast and visible keyboard focus rings; primary visual hierarchy for `Calibrar (C)` (switching to `Cancelar (Esc)` while calibrating); confirmation dialog before clearing captures; disabled `Revisar con IA (R)` button when no frame is available or a review is running; hover tooltips and a shortcut legend (`C`, `P`, `V`, `R`, `←/→`, `Esc`, `Tab`); click-to-zoom thumbnail and keyboard navigation inside a single reusable zoom modal; and a quick-help modal (`?`) documenting calibration, status legend, privacy, and shortcuts.
+
+#### Scenario: Escape con prioridad contextual
+- **WHEN** el usuario pulsa `Esc` con un modal abierto o durante una calibración activa
+- **THEN** cierra primero el modal o cancela la calibración en lugar de cerrar la aplicación completa

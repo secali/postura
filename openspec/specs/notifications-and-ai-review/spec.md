@@ -17,18 +17,30 @@ The system SHALL map every posture issue label to a concise, natural Spanish phr
   - `"Te estás inclinando hacia la pantalla, apóyate en el respaldo."`
   - `"Te estás escurriendo en la silla, recoloca la espalda en el respaldo."`
 
-### Requirement: Historial circular de capturas anotadas
+### Requirement: Historial circular de capturas anotadas y peor fotograma
 
-The system SHALL save annotated alert snapshots locally in `capturas/` and track them in `historial.json` (newest first) enforcing a ring buffer of at most `MAX_CAPTURES = 20` entries, deleting evicted JPEG files automatically and providing `clear_captures`.
+The system SHALL save annotated alert snapshots locally in `capturas/` and track them in `historial.json` (newest first) enforcing a ring buffer of at most `MAX_CAPTURES = 20` entries, deleting evicted JPEG files automatically and providing `clear_captures`. During each bad-posture episode (`advertencia` / `alerta`), `WorstFrameTracker` SHALL retain only the single highest-severity candidate frame evaluated on raw (non-EMA-lagged) metrics using `(not is_good, severity)` ordering, copy the frame and landmarks only when beaten, save that frame (with matching landmarks and evaluation) when `should_alert` triggers, and clear the buffer after alert, full recovery, pause, or calibration.
 
 #### Scenario: Límite del búfer circular
 - **WHEN** se guardan 4 capturas con `max_captures = 3`
 - **THEN** permanecen únicamente las 3 más recientes y el archivo más antiguo se elimina del disco
 
+#### Scenario: Selección del peor fotograma ante recuperación por retraso EMA
+- **WHEN** se observa un fotograma con `is_good = False, severity = 1.85` seguido de un fotograma de recuperación con `is_good = True, severity = 0.45`
+- **THEN** `pop_best` devuelve el fotograma de `severity = 1.85` y limpia el estado para la siguiente ventana de alerta
+
+#### Scenario: Fallback seguro cuando no hay fotograma malo instantáneo
+- **WHEN** el búfer solo contiene fotogramas `is_good = True` o está vacío al disparar la alerta
+- **THEN** `pop_best` devuelve el fotograma actual y la evaluación `upd.evaluation` de la alerta
+
 ### Requirement: Revisión fisioterapéutica puntual con Antigravity CLI
 
-The system SHALL run on-demand posture reviews using `agy -p --output-format json --json-schema` (`ai_reviewer.py`) on a temporary clean frame that MUST be deleted immediately after the call. The metrics summary built in `postura.py` SHALL include `inclinacion_mirada` and `pitch_cabeza` (`+abajo/-arriba`) in oblique mode, and the prompt SHALL instruct evaluating forward head, cervical flexion/extension, shoulder tension/protraction, leaning toward the screen, and chair slouching while respecting cervical straightening.
+The system SHALL run on-demand posture reviews using `agy -p --output-format json --json-schema` (`ai_reviewer.py`) with default model `DEFAULT_AI_MODEL = "gemini-helium-low"` (overridable via `--ai-model`) on a temporary clean frame that MUST be deleted immediately after the call. The metrics summary built in `postura.py` SHALL include `inclinacion_mirada` and `pitch_cabeza` (`+abajo/-arriba`) in oblique mode, and the prompt SHALL instruct evaluating forward head, cervical flexion/extension, shoulder tension/protraction, leaning toward the screen, and chair slouching while respecting cervical straightening.
 
 #### Scenario: Respuesta estructurada y limpieza temporal
 - **WHEN** `parse_agy_json` procesa una salida JSON válida de `agy`
 - **THEN** devuelve `AIReviewResult` con `ok = True`, `calidad`, `resumen` y `consejos`, y el archivo `.tmp_ai_review_*.jpg` se elimina tras finalizar
+
+#### Scenario: Modelo por defecto configurado
+- **WHEN** se consulta `DEFAULT_AI_MODEL` en `ai_reviewer.py`
+- **THEN** su valor es `"gemini-helium-low"`
