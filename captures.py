@@ -72,6 +72,32 @@ def load_capture_history(captures_dir: Path = CAPTURES_DIR) -> list[CaptureEntry
     return entries
 
 
+def write_jpeg(path: Path | str, frame_bgr: np.ndarray, quality: int = 88) -> bool:
+    """Guarda una imagen JPEG soportando rutas con tildes/Unicode en Windows y Linux."""
+    ok, buf = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    if not ok:
+        return False
+    target = Path(path)
+    try:
+        target.write_bytes(buf.tobytes())
+        return True
+    except OSError:
+        target.unlink(missing_ok=True)
+        return False
+
+
+def read_image_bgr(path: Path | str) -> Optional[np.ndarray]:
+    """Lee una imagen BGR soportando rutas con tildes/Unicode en Windows y Linux."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    arr = np.frombuffer(raw, dtype=np.uint8)
+    return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+
+
 def save_alert_capture(
     frame_bgr: np.ndarray,
     issues: Sequence[str],
@@ -89,8 +115,7 @@ def save_alert_capture(
         counter += 1
 
     target = captures_dir / filename
-    ok = cv2.imwrite(str(target), frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-    if not ok:
+    if not write_jpeg(target, frame_bgr, quality=88):
         target.unlink(missing_ok=True)
         return None
 

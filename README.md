@@ -8,32 +8,45 @@ Todo el procesamiento continuo ocurre en tu equipo; no se guarda ni se envía ni
 
 ## Requisitos e instalación
 
-- **Sistema:** Linux con webcam accesible (`/dev/video*`) y Python 3.10+.
-- **Dependencias de Python** (instaladas en `.venv/`): `mediapipe`, `opencv-contrib-python`, `numpy`, `pillow` y `tkinter` (incluido en el paquete de sistema de Python para la interfaz gráfica).
-- **Modelos MediaPipe** en `models/` (no incluidos en el repo):
+- **Sistema:** Linux o Windows 10/11 con webcam accesible y Python 3.10+.
+- **Dependencias de Python** (instaladas en `.venv/` desde [`requirements.txt`](requirements.txt)): `mediapipe`, `opencv-python` (o `opencv-contrib-python`), `numpy` y `tkinter` (incluido en el instalador oficial de Python en Windows y en el paquete de sistema en Linux).
+- **Modelos MediaPipe** en `models/` (se descargan automáticamente si faltan; no incluidos en el repo):
   - `pose_landmarker_full.task` (por defecto)
   - `pose_landmarker_lite.task` (opcional, con `--lite`)
-- **Notificaciones y voz (opcionales):**
-  - `notify-send` para notificaciones de escritorio.
-  - **Piper TTS** en `tts/piper/` y voz en español `tts/es_ES-davefx-medium.onnx` (+ `.onnx.json`) para avisos por voz local.
+- **Notificaciones, timbre y voz (multiplataforma):**
+  - **Linux:** `notify-send` para notificaciones, `pw-play`/`paplay`/`aplay` para timbre, y **Piper TTS** en `tts/piper/` + voz `tts/es_ES-davefx-medium.onnx` (con fallback a `spd-say`/`espeak-ng`).
+  - **Windows:** notificaciones Toast nativas (PowerShell), timbre con `winsound` (sin instalar nada extra) y voz en español nativa con SAPI (`System.Speech`). Si colocas `piper.exe` en `tts/piper/` y la voz en `tts/`, también usa Piper automáticamente.
 - **Revisión puntual con IA (opcional):** [Antigravity CLI](https://antigravity.google) (`agy`).
 
 ```bash
+# Linux
 python3 -m venv .venv
-.venv/bin/pip install mediapipe opencv-contrib-python numpy pillow
+.venv/bin/pip install -r requirements.txt
+```
+
+```bat
+:: Windows
+py -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
 ```
 
 ## Ejecutar
 
 ```bash
+# Linux
 ./ejecutar.sh
+```
+
+```bat
+:: Windows (sin ventana de consola en modo GUI)
+ejecutar.bat
 ```
 
 ## Uso rápido
 
 1. Siéntate cómodo y apoyado en el respaldo, con los brazos sobre teclado/ratón, hombros sueltos y mirando a tu monitor.
 2. Pulsa **Calibrar (C)**: tras 2 s guardará tu referencia en `calibracion.json`, hará una comprobación rápida local y (si tienes marcada **Validar cal. con IA**) pedirá a `agy` una valoración fisioterapéutica de esa captura.
-3. Si mantienes una mala postura sostenida durante más de **30 s** seguidos, recibirás una notificación (`notify-send`) y un aviso por voz natural (por ejemplo: *"Tienes los hombros adelantados, llévalos atrás."*). Los audios se cachean en `tts/cache/`.
+3. Si mantienes una mala postura sostenida durante el tiempo de gracia (por defecto **60 s**, ponderado por severidad), primero recibirás un aviso **solo con timbre** (+ notificación, sin voz) y, si persiste tras la espera mínima (**3 min**, con espaciado progresivo **3 → 6 → 10 min**), sonará con timbre + voz natural (por ejemplo: *"Tienes los hombros adelantados, llévalos atrás."*). Todo es configurable desde **Ajustes (A)**. Los audios se cachean en `tts/cache/`.
 4. Cada **40 min** sentado sin levantarte recibirás un recordatorio suave de **pausa activa** (se reinicia automáticamente si te levantas ~45 s; puedes activarlo/desactivarlo con la casilla **Pausa 40m**). Al minimizar la ventana, la vista previa se pausa sola para bajar el consumo al mínimo.
 5. Cada vez que salta un aviso de mala postura, se guarda automáticamente una **captura anotada** en `capturas/` (hasta las 20 más recientes) y puedes verla en el panel lateral **Capturas de avisos** (`◀` / `▶`, **Ampliar**, **Limpiar**).
 6. Usa **Revisar con IA** en cualquier momento para una valoración puntual, o **Probar aviso** para escuchar la voz.
@@ -41,6 +54,8 @@ python3 -m venv .venv
 ## Atajos de teclado
 
 - `C`: Calibrar postura de referencia (o cancelar mientras calibra)
+- `2`: Calibrar **monitor 2** (si usas 2 monitores uno al lado del otro; también disponible en **Ajustes (A)**)
+- `A`: Abrir **Ajustes** de avisos y detección (perfiles, gracia, cooldown, backoff, márgenes, monitor 2)
 - `P`: Pausar / Reanudar (o cancelar calibración si está en curso)
 - `V`: Ocultar / Mostrar vista previa de vídeo
 - `R`: Revisar postura ahora con IA
@@ -55,8 +70,8 @@ python3 -m venv .venv
 ./ejecutar.sh --camera 1              # Elegir una webcam concreta (/dev/video1)
 ./ejecutar.sh --sensitivity alta      # baja | normal | media-alta | alta
 ./ejecutar.sh --analysis-fps 2        # Análisis MediaPipe por segundo (defecto: 2 FPS; vista previa ~10 FPS, pausada al minimizar)
-./ejecutar.sh --grace 30              # Segundos antes de avisar (defecto: 30)
-./ejecutar.sh --cooldown 60           # Segundos entre avisos (defecto: 60)
+./ejecutar.sh --grace 60              # Segundos antes de avisar (defecto: 60)
+./ejecutar.sh --cooldown 180          # Segundos mínimos globales entre avisos (defecto: 180)
 ./ejecutar.sh --break-minutes 40      # Recordatorio de pausa activa (0 desactiva; defecto: 40)
 ./ejecutar.sh --lite                  # Usar modelo lite en vez de full
 ./ejecutar.sh --ai-model gemini-helium-low      # Modelo de agy para revisión IA
@@ -105,7 +120,7 @@ python3 -m venv .venv
 ## Privacidad
 
 - El análisis continuo con la webcam ocurre 100 % en local.
-- `calibracion.json`, `capturas/` y las imágenes temporales `.tmp_ai_review_*.jpg` están excluidos en [`.gitignore`](.gitignore).
+- `calibracion.json`, `calibracion_m2.json`, `configuracion.json`, `capturas/` y las imágenes temporales `.tmp_ai_review_*.jpg` están excluidos en [`.gitignore`](.gitignore).
 - Los modelos binarios (`models/*.task`) y el motor/voces de Piper (`tts/piper/`, `tts/*.onnx*`, `tts/cache/`) tampoco se versionan.
 
 ## Desarrollo guiado por especificaciones (OpenSpec)

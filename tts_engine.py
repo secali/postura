@@ -6,15 +6,28 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Optional, Sequence
 
 BASE_DIR = Path(__file__).resolve().parent
 TTS_DIR = BASE_DIR / "tts"
-PIPER_BIN = TTS_DIR / "piper" / "piper"
+PIPER_BIN = TTS_DIR / "piper" / ("piper.exe" if sys.platform == "win32" else "piper")
 VOICE_MODEL = TTS_DIR / "es_ES-davefx-medium.onnx"
 CACHE_DIR = TTS_DIR / "cache"
+
+LINUX_SOUND_CANDIDATES = (
+    "/usr/share/sounds/freedesktop/stereo/bell.oga",
+    "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
+    "/usr/share/sounds/freedesktop/stereo/complete.oga",
+)
+WINDOWS_SOUND_NAMES = (
+    "Windows Notify System Generic.wav",
+    "Windows Notify.wav",
+    "chimes.wav",
+    "notify.wav",
+)
 
 SPOKEN_ISSUE_MAP: dict[str, str] = {
     "Hombros tensos / subidos": "Tienes los hombros tensos o subidos, relájalos",
@@ -55,24 +68,132 @@ def format_spoken_message(issues: Sequence[str], max_issues: int = 2) -> str:
     return ". ".join(phrases) + "."
 
 
+def _subprocess_kwargs() -> dict[str, object]:
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        return {"creationflags": flags} if flags else {}
+    return {}
+
+
+def resolve_piper_bin(piper_bin: Optional[Path] = None) -> Optional[Path]:
+    """Localiza el ejecutable de Piper en Linux o Windows (local o en PATH)."""
+    target = PIPER_BIN if piper_bin is None else Path(piper_bin)
+    if target.is_file():
+        return target
+    if sys.platform == "win32" and not target.suffix:
+        exe = target.with_suffix(".exe")
+        if exe.is_file():
+            return exe
+    if piper_bin is None or target == PIPER_BIN:
+        found = shutil.which("piper")
+        if found:
+            return Path(found)
+    return None
+
+
+def find_system_chime() -> Optional[str]:
+    """Devuelve la ruta al sonido de aviso nativo del sistema operativo si existe."""
+    if sys.platform == "win32":
+        sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        media_dir = sys_root / "Media"
+        for name in WINDOWS_SOUND_NAMES:
+            candidate = media_dir / name
+            if candidate.is_file():
+                return str(candidate)
+        return None
+    return next((p for p in LINUX_SOUND_CANDIDATES if os.path.isfile(p)), None)
+
+
 def _audio_player() -> Optional[str]:
     return shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
 
 
 def play_wav_blocking(wav_path: Path | str) -> bool:
     """Reproduce un archivo de audio (WAV/OGA) de forma síncrona."""
+    path_str = str(wav_path)
+    if not os.path.isfile(path_str):
+        return False
+    if sys.platform == "win32":
+        try:
+            import winsound  # type: ignore[import-not-found]
+
+            winsound.PlaySound(path_str, winsound.SND_FILENAME)
+            return True
+        except Exception:
+            return False
     player = _audio_player()
-    if not player or not os.path.isfile(wav_path):
+    if not player:
         return False
     try:
         subprocess.run(
-            [player, str(wav_path)],
+            [player, path_str],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
             timeout=20,
+            **_subprocess_kwargs(),
         )
         return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def play_chime_blocking(sound_file: Optional[str] = None) -> bool:
+    """Reproduce el timbre del sistema (archivo o fallback MessageBeep en Windows)."""
+    if sound_file and os.path.isfile(sound_file):
+        if sys.platform != "win32" or sound_file.lower().endswith(".wav"):
+            if play_wav_blocking(sound_file):
+                return True
+    if sys.platform == "win32":
+        try:
+            import winsound  # type: ignore[import-not-found]
+
+            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def find_windows_powershell() -> Optional[str]:
+    """Localiza powershell.exe en PATH o en su ruta estándar de %SystemRoot%."""
+    found = shutil.which("powershell")
+    if found:
+        return found
+    sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    candidate = sys_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    if candidate.is_file():
+        return str(candidate)
+    return None
+
+
+def _speak_windows_sapi(text: str) -> bool:
+    """Fallback nativo en Windows usando SAPI (System.Speech) sin dependencias extra."""
+    ps = find_windows_powershell()
+    if not ps:
+        return False
+    script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$v = $s.GetInstalledVoices() | Where-Object { "
+        "$_.VoiceInfo.Culture.TwoLetterISOLanguageName -eq 'es' "
+        "} | Select-Object -First 1; "
+        "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
+        "$s.Speak($env:POSTURA_TTS_TEXT)"
+    )
+    env = dict(os.environ)
+    env["POSTURA_TTS_TEXT"] = text
+    try:
+        res = subprocess.run(
+            [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=20,
+            **_subprocess_kwargs(),
+        )
+        return res.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -87,7 +208,8 @@ def synthesize_to_wav(
     cleaned = text.strip()
     if not cleaned:
         return None
-    if not (piper_bin.is_file() and model_path.is_file()):
+    resolved_piper = resolve_piper_bin(piper_bin)
+    if not (resolved_piper is not None and model_path.is_file()):
         return None
 
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -100,7 +222,7 @@ def synthesize_to_wav(
     try:
         res = subprocess.run(
             [
-                str(piper_bin),
+                str(resolved_piper),
                 "--model",
                 str(model_path),
                 "--output_file",
@@ -111,6 +233,7 @@ def synthesize_to_wav(
             stderr=subprocess.DEVNULL,
             check=False,
             timeout=15,
+            **_subprocess_kwargs(),
         )
         if res.returncode != 0 or not tmp_path.is_file() or tmp_path.stat().st_size <= 1000:
             tmp_path.unlink(missing_ok=True)
@@ -129,23 +252,24 @@ def speak_blocking(
     cache_dir: Path = CACHE_DIR,
     use_cache: bool = True,
 ) -> bool:
-    """Reproduce un mensaje con Piper TTS; si use_cache=False borra el WAV temporal al acabar."""
+    """Reproduce un mensaje con Piper TTS (o voz nativa del sistema como fallback)."""
+    resolved_piper = resolve_piper_bin(piper_bin)
     if use_cache:
         wav_path = synthesize_to_wav(
             text,
-            piper_bin=piper_bin,
+            piper_bin=resolved_piper or piper_bin,
             model_path=model_path,
             cache_dir=cache_dir,
         )
         if wav_path is not None and play_wav_blocking(wav_path):
             return True
-    elif piper_bin.is_file() and model_path.is_file() and text.strip():
+    elif resolved_piper is not None and model_path.is_file() and text.strip():
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmp_wav = cache_dir / f".oneshot_{os.getpid()}_{threading.get_ident()}.wav"
         try:
             res = subprocess.run(
                 [
-                    str(piper_bin),
+                    str(resolved_piper),
                     "--model",
                     str(model_path),
                     "--output_file",
@@ -156,6 +280,7 @@ def speak_blocking(
                 stderr=subprocess.DEVNULL,
                 check=False,
                 timeout=15,
+                **_subprocess_kwargs(),
             )
             if res.returncode == 0 and tmp_wav.is_file() and tmp_wav.stat().st_size > 1000:
                 if play_wav_blocking(tmp_wav):
@@ -163,7 +288,13 @@ def speak_blocking(
         except (OSError, subprocess.SubprocessError):
             pass
         finally:
-            tmp_wav.unlink(missing_ok=True)
+            try:
+                tmp_wav.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    if sys.platform == "win32":
+        return _speak_windows_sapi(text)
 
     if shutil.which("spd-say"):
         cmd = ["spd-say", "-w", "-l", "es", text]
@@ -178,6 +309,7 @@ def speak_blocking(
             stderr=subprocess.DEVNULL,
             check=False,
             timeout=15,
+            **_subprocess_kwargs(),
         )
         return True
     except (OSError, subprocess.SubprocessError):
@@ -208,7 +340,8 @@ def play_alert_audio_async(
     sound_file: Optional[str] = None,
 ) -> None:
     """Lanza timbre y/o voz en un hilo en segundo plano sin solapar avisos."""
-    if not use_voice and not (use_sound and sound_file):
+    can_chime = use_sound and (bool(sound_file) or sys.platform == "win32")
+    if not use_voice and not can_chime:
         return
     if not _AUDIO_LOCK.acquire(blocking=False):
         return
@@ -217,8 +350,8 @@ def play_alert_audio_async(
 
     def _worker() -> None:
         try:
-            if use_sound and sound_file:
-                play_wav_blocking(sound_file)
+            if can_chime:
+                play_chime_blocking(sound_file)
             if use_voice and spoken_text:
                 speak_blocking(spoken_text)
         finally:

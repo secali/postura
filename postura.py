@@ -30,9 +30,11 @@ from captures import (
     WorstFrameTracker,
     clear_captures,
     load_capture_history,
+    read_image_bgr,
     save_alert_capture,
 )
 from posture_core import (
+    ALERT_PROFILES,
     LEFT_EAR,
     LEFT_EYE,
     LEFT_SHOULDER,
@@ -52,7 +54,12 @@ from posture_core import (
     evaluate_posture,
     extract_metrics,
 )
-from tts_engine import play_alert_audio_async, speak_text_async
+from tts_engine import (
+    find_system_chime,
+    find_windows_powershell,
+    play_alert_audio_async,
+    speak_text_async,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_DIR = BASE_DIR / "models"
@@ -70,13 +77,10 @@ MODEL_VARIANTS: dict[str, tuple[Path, str]] = {
 }
 MODEL_PATH, MODEL_URL = MODEL_VARIANTS["full"]
 CALIBRATION_PATH = BASE_DIR / "calibracion.json"
+CALIBRATION_M2_PATH = BASE_DIR / "calibracion_m2.json"
 CONFIG_PATH = BASE_DIR / "configuracion.json"
 
-SOUND_CANDIDATES = (
-    "/usr/share/sounds/freedesktop/stereo/bell.oga",
-    "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
-    "/usr/share/sounds/freedesktop/stereo/complete.oga",
-)
+UI_FONT = "Segoe UI" if sys.platform == "win32" else "Sans"
 
 PREVIEW_WIDTH = 480
 PREVIEW_HEIGHT = 360
@@ -158,21 +162,43 @@ def pick_default_camera() -> int:
     return real[0] if real else devices[0][0]
 
 
+def _camera_label(idx: int, name: str) -> str:
+    if sys.platform.startswith("linux"):
+        return f"/dev/video{idx} ({name})"
+    return name or f"Cámara {idx}"
+
+
+def _open_camera_index(
+    idx: int, backends: Optional[Sequence[int]] = None
+) -> Optional[cv2.VideoCapture]:
+    """Abre una webcam usando el backend óptimo en Linux (V4L2) o Windows (DirectShow/MSMF)."""
+    if backends is None:
+        if sys.platform.startswith("linux"):
+            backends = [cv2.CAP_V4L2]
+        elif sys.platform == "win32":
+            backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, cv2.CAP_ANY]
+        else:
+            backends = [cv2.CAP_ANY]
+
+    for backend in backends:
+        cap = cv2.VideoCapture(idx, backend)
+        if not cap.isOpened():
+            cap.release()
+            continue
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        for _ in range(3):
+            ok, frame = cap.read()
+            if ok and frame is not None and frame.size > 0:
+                return cap
+        cap.release()
+    return None
+
+
 def _open_v4l2_index(idx: int) -> Optional[cv2.VideoCapture]:
-    """Abre un nodo V4L2 sin fallback a FFMPEG y verifica que entregue fotogramas reales."""
-    backend = cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_ANY
-    cap = cv2.VideoCapture(idx, backend)
-    if not cap.isOpened():
-        cap.release()
-        return None
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    ok, frame = cap.read()
-    if not ok or frame is None or frame.size == 0:
-        cap.release()
-        return None
-    return cap
+    """Alias retrocompatible de `_open_camera_index`."""
+    return _open_camera_index(idx)
 
 
 def read_camera_frame(
@@ -198,8 +224,21 @@ def open_camera(camera_index: Optional[int]) -> tuple[Optional[cv2.VideoCapture]
         return cap, camera_index, name
 
     if not devices:
-        cap = _open_v4l2_index(0)
-        return cap, 0, "Cámara 0"
+        if sys.platform == "win32":
+            for idx in range(4):
+                cap = _open_camera_index(idx, backends=[cv2.CAP_DSHOW])
+                if cap is not None:
+                    return cap, idx, f"Cámara {idx}"
+            for idx in range(4):
+                cap = _open_camera_index(idx, backends=[cv2.CAP_MSMF, cv2.CAP_ANY])
+                if cap is not None:
+                    return cap, idx, f"Cámara {idx}"
+        else:
+            for idx in range(4):
+                cap = _open_camera_index(idx)
+                if cap is not None:
+                    return cap, idx, f"Cámara {idx}"
+        return None, 0, "Cámara 0"
 
     ordered = [d for d in devices if not is_virtual_camera_name(d[1])] + [
         d for d in devices if is_virtual_camera_name(d[1])
@@ -213,38 +252,85 @@ def open_camera(camera_index: Optional[int]) -> tuple[Optional[cv2.VideoCapture]
     return None, first_idx, first_name
 
 
+def _send_windows_notification(title: str, body: str) -> None:
+    """Muestra una notificación Toast nativa en Windows (con fallback a balloon tip)."""
+    ps = find_windows_powershell()
+    if not ps:
+        return
+    script = (
+        "$t = $env:POSTURA_NOTIFY_TITLE; $b = $env:POSTURA_NOTIFY_BODY; "
+        "try { "
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
+        "[Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; "
+        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; "
+        "$et = [System.Security.SecurityElement]::Escape($t); "
+        "$eb = [System.Security.SecurityElement]::Escape($b); "
+        "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument; "
+        "$xml.LoadXml(\"<toast><visual><binding template='ToastText02'><text id='1'>$et</text><text id='2'>$eb</text></binding></visual></toast>\"); "
+        "$toast = New-Object Windows.UI.Notifications.ToastNotification $xml; "
+        "$appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'; "
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast); "
+        "} catch { "
+        "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; "
+        "$n = New-Object System.Windows.Forms.NotifyIcon; "
+        "$n.Icon = [System.Drawing.SystemIcons]::Warning; "
+        "$n.Visible = $true; "
+        "$n.ShowBalloonTip(5000, $t, $b, [System.Windows.Forms.ToolTipIcon]::Warning); "
+        "Start-Sleep -Seconds 6; $n.Visible = $false; $n.Dispose(); "
+        "}"
+    )
+    env = dict(os.environ)
+    env["POSTURA_NOTIFY_TITLE"] = title
+    env["POSTURA_NOTIFY_BODY"] = body
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    kwargs: dict[str, object] = {"creationflags": flags} if flags else {}
+    try:
+        subprocess.Popen(
+            [ps, "-NoProfile", "-NonInteractive", "-Command", script],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **kwargs,
+        )
+    except OSError:
+        pass
+
+
 def send_alert(
     issues: Sequence[str],
     use_notify: bool = True,
     use_sound: bool = False,
     use_voice: bool = True,
 ) -> None:
-    """Envía aviso de escritorio, timbre y/o voz neural sin bloquear el bucle principal."""
+    """Envía aviso de escritorio, timbre y/o voz sin bloquear el bucle principal."""
     text = " • ".join(issues) if issues else "Corrige tu postura de cuello, cabeza y hombros."
 
-    if use_notify and shutil.which("notify-send"):
-        try:
-            subprocess.Popen(
-                [
-                    "notify-send",
-                    "-a",
-                    "Monitor de Postura",
-                    "-u",
-                    "normal",
-                    "-i",
-                    "dialog-warning",
-                    "-h",
-                    "string:x-canonical-private-synchronous:postura",
-                    "Revisa tu postura",
-                    text,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except OSError:
-            pass
+    if use_notify:
+        if sys.platform == "win32":
+            _send_windows_notification("Revisa tu postura", text)
+        elif shutil.which("notify-send"):
+            try:
+                subprocess.Popen(
+                    [
+                        "notify-send",
+                        "-a",
+                        "Monitor de Postura",
+                        "-u",
+                        "normal",
+                        "-i",
+                        "dialog-warning",
+                        "-h",
+                        "string:x-canonical-private-synchronous:postura",
+                        "Revisa tu postura",
+                        text,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
 
-    sound_file = next((p for p in SOUND_CANDIDATES if os.path.isfile(p)), None)
+    sound_file = find_system_chime()
     play_alert_audio_async(
         issues,
         use_voice=use_voice,
@@ -259,7 +345,7 @@ class PostureDetector:
     def __init__(self, model_path: Path = MODEL_PATH) -> None:
         ensure_model(model_path)
         options = PoseLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=str(model_path)),
+            base_options=BaseOptions(model_asset_buffer=model_path.read_bytes()),
             running_mode=RunningMode.VIDEO,
             num_poses=1,
             min_pose_detection_confidence=0.5,
@@ -430,10 +516,13 @@ def _track_worst_frame(
     if status in ("advertencia", "alerta") and metrics is not None:
         raw_eval = evaluate_posture(
             metrics,
-            calibration=monitor.calibration,
+            calibration=monitor.active_calibration,
             sensitivity=monitor.sensitivity,
             active_issues=evaluation.issues if evaluation is not None else None,
             neutral_anchor=monitor.neutral_anchor,
+            shoulder_margin_scale=monitor.shoulder_margin_scale,
+            combined_enabled=monitor.combined_enabled,
+            combined_sum_threshold=monitor.combined_sum_threshold,
         )
         tracker.observe(frame_bgr, landmarks, raw_eval)
     elif status == "ok" and bad_elapsed == 0.0:
@@ -443,12 +532,47 @@ def _track_worst_frame(
 def run_headless(args: argparse.Namespace) -> int:
     """Modo sin ventana gráfica: muestra estado en consola y envía avisos nativos."""
     calibration = CalibrationData.load(CALIBRATION_PATH)
+    calibration_m2 = CalibrationData.load(CALIBRATION_M2_PATH)
+    prefs = UserPreferences.load(CONFIG_PATH)
+    cli_flags = getattr(args, "_cli_flags", set())
+
+    eff_grace = args.grace if "--grace" in cli_flags else prefs.grace_seconds
+    eff_cooldown = args.cooldown if "--cooldown" in cli_flags else prefs.cooldown_seconds
+    eff_sensitivity = args.sensitivity if "--sensitivity" in cli_flags else prefs.sensitivity
+    eff_break_mins = (
+        max(0.0, float(args.break_minutes))
+        if "--break-minutes" in cli_flags
+        else (prefs.break_minutes if prefs.break_enabled else 0.0)
+    )
+    eff_analysis_fps = (
+        args.analysis_fps if "--analysis-fps" in cli_flags else prefs.analysis_fps
+    )
+    eff_sound = (
+        (args.sound and not args.no_sound)
+        if ("--sound" in cli_flags or "--no-sound" in cli_flags)
+        else prefs.sound
+    )
+    eff_voice = (
+        (not args.no_voice)
+        if ("--voice" in cli_flags or "--no-voice" in cli_flags)
+        else prefs.voice
+    )
+
     monitor = PostureMonitorState(
-        grace_seconds=args.grace,
-        cooldown_seconds=args.cooldown,
-        sensitivity=args.sensitivity,
+        grace_seconds=eff_grace,
+        recovery_seconds=prefs.recovery_seconds,
+        cooldown_seconds=eff_cooldown,
+        sensitivity=eff_sensitivity,
         calibration=calibration,
-        break_interval_seconds=max(0.0, args.break_minutes * 60.0),
+        secondary_calibration=calibration_m2,
+        break_interval_seconds=max(0.0, eff_break_mins * 60.0),
+        backoff_enabled=prefs.backoff_enabled,
+        cooldown_max_seconds=max(eff_cooldown, prefs.cooldown_max_seconds),
+        severity_weighted_grace=prefs.severity_weighted_grace,
+        soft_first_alert=prefs.soft_first_alert,
+        shoulder_margin_scale=prefs.shoulder_margin_scale,
+        combined_enabled=prefs.combined_enabled,
+        combined_sum_threshold=prefs.combined_sum_threshold,
     )
     model_variant = "lite" if args.lite else args.model_variant
     sel_model_path, sel_model_url = resolve_model(model_variant)
@@ -462,7 +586,7 @@ def run_headless(args: argparse.Namespace) -> int:
     next_retry = 0.0
     next_phys_check = 0.0
 
-    analysis_fps = min(15.0, max(0.5, float(args.analysis_fps)))
+    analysis_fps = min(15.0, max(0.5, float(eff_analysis_fps)))
     analysis_interval = 1.0 / analysis_fps
 
     print(
@@ -470,9 +594,11 @@ def run_headless(args: argparse.Namespace) -> int:
         "Pulsa Ctrl+C para salir."
     )
     if calibration:
-        print(f"Calibración cargada ({calibration.mode}) desde {CALIBRATION_PATH}.")
+        print(f"Calibración M1 cargada ({calibration.mode}) desde {CALIBRATION_PATH}.")
     else:
         print("Sin calibración previa: usando valores ergonómicos por defecto.")
+    if calibration_m2:
+        print(f"Calibración M2 cargada ({calibration_m2.mode}) desde {CALIBRATION_M2_PATH}.")
 
     try:
         while True:
@@ -524,23 +650,25 @@ def run_headless(args: argparse.Namespace) -> int:
                     cap_landmarks,
                     cap_eval,
                     "alerta",
-                    calibration=monitor.calibration,
+                    calibration=monitor.active_calibration,
                 )
                 save_alert_capture(alert_frame, cap_eval.issues)
+                is_soft = upd.alert_level == "suave"
                 send_alert(
                     cap_eval.issues,
                     use_notify=not args.no_notify,
-                    use_sound=args.sound and not args.no_sound,
-                    use_voice=not args.no_voice,
+                    use_sound=(not args.no_sound) if is_soft else eff_sound,
+                    use_voice=False if is_soft else eff_voice,
                 )
-                print(f"[AVISO] {' | '.join(cap_eval.issues)}")
+                tag = "[AVISO suave]" if is_soft else "[AVISO]"
+                print(f"{tag} {' | '.join(cap_eval.issues)}")
 
             if upd.should_break_remind:
                 send_alert(
                     ["Pausa activa"],
                     use_notify=not args.no_notify,
-                    use_sound=args.sound and not args.no_sound,
-                    use_voice=not args.no_voice,
+                    use_sound=eff_sound,
+                    use_voice=eff_voice,
                 )
                 print("[PAUSA] Llevas un rato en la misma postura: mueve hombros y estira un poco.")
 
@@ -612,7 +740,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 text=self.text,
                 bg="#21262d",
                 fg="#f0f6fc",
-                font=("Sans", 8),
+                font=(UI_FONT, 8),
                 padx=8,
                 pady=4,
                 wraplength=260,
@@ -658,10 +786,10 @@ def run_gui(args: argparse.Namespace) -> int:
             self.root.resizable(False, False)
 
             self.calibration = CalibrationData.load(CALIBRATION_PATH)
+            self.calibration_m2 = CalibrationData.load(CALIBRATION_M2_PATH)
             self.prefs = UserPreferences.load(CONFIG_PATH)
             cli_flags = getattr(args, "_cli_flags", set())
 
-            self.break_minutes = max(0.0, float(args.break_minutes))
             self.ai_model = args.ai_model
 
             if "--analysis-fps" in cli_flags:
@@ -672,11 +800,18 @@ def run_gui(args: argparse.Namespace) -> int:
             eff_sensitivity = (
                 args.sensitivity if "--sensitivity" in cli_flags else self.prefs.sensitivity
             )
-            eff_break_enabled = (
-                (self.break_minutes > 0)
-                if "--break-minutes" in cli_flags
-                else (self.prefs.break_enabled and self.break_minutes > 0)
+            eff_grace = (
+                args.grace if "--grace" in cli_flags else self.prefs.grace_seconds
             )
+            eff_cooldown = (
+                args.cooldown if "--cooldown" in cli_flags else self.prefs.cooldown_seconds
+            )
+            if "--break-minutes" in cli_flags:
+                self.break_minutes = max(0.0, float(args.break_minutes))
+                eff_break_enabled = self.break_minutes > 0
+            else:
+                self.break_minutes = max(0.0, float(self.prefs.break_minutes))
+                eff_break_enabled = self.prefs.break_enabled and self.break_minutes > 0
             eff_voice = (
                 (not args.no_voice)
                 if ("--voice" in cli_flags or "--no-voice" in cli_flags)
@@ -689,11 +824,20 @@ def run_gui(args: argparse.Namespace) -> int:
             )
 
             self.monitor = PostureMonitorState(
-                grace_seconds=args.grace,
-                cooldown_seconds=args.cooldown,
+                grace_seconds=eff_grace,
+                recovery_seconds=self.prefs.recovery_seconds,
+                cooldown_seconds=eff_cooldown,
                 sensitivity=eff_sensitivity,
                 calibration=self.calibration,
+                secondary_calibration=self.calibration_m2,
                 break_interval_seconds=(self.break_minutes * 60.0) if eff_break_enabled else 0.0,
+                backoff_enabled=self.prefs.backoff_enabled,
+                cooldown_max_seconds=max(eff_cooldown, self.prefs.cooldown_max_seconds),
+                severity_weighted_grace=self.prefs.severity_weighted_grace,
+                soft_first_alert=self.prefs.soft_first_alert,
+                shoulder_margin_scale=self.prefs.shoulder_margin_scale,
+                combined_enabled=self.prefs.combined_enabled,
+                combined_sum_threshold=self.prefs.combined_sum_threshold,
             )
             model_variant = "lite" if args.lite else args.model_variant
             sel_model_path, sel_model_url = resolve_model(model_variant)
@@ -711,6 +855,8 @@ def run_gui(args: argparse.Namespace) -> int:
             self.cal_countdown_end: Optional[float] = None
             self.cal_total_countdown = 2.0
             self.cal_total_capture = 2.0
+            self._pending_cal_slot: int = 1
+            self._last_active_monitor: int = self.monitor.active_monitor
             self.ai_busy = False
             self.closed = False
             self._photo_ref: Optional[tk.PhotoImage] = None
@@ -723,6 +869,7 @@ def run_gui(args: argparse.Namespace) -> int:
             self._zoom_prev_btn: Optional[tk.Button] = None
             self._zoom_next_btn: Optional[tk.Button] = None
             self._help_win: Optional[tk.Toplevel] = None
+            self._settings_win: Optional[tk.Toplevel] = None
             self._after_id: Optional[str] = None
             self._last_clean_frame: Optional[np.ndarray] = None
             self._last_metrics: Optional[PostureMetrics] = None
@@ -797,7 +944,7 @@ def run_gui(args: argparse.Namespace) -> int:
             self.status_title = tk.Label(
                 status_top,
                 text="○  Iniciando cámara...",
-                font=("Sans", 13, "bold"),
+                font=(UI_FONT, 13, "bold"),
                 bg="#21262d",
                 fg=fg,
                 anchor="w",
@@ -807,7 +954,7 @@ def run_gui(args: argparse.Namespace) -> int:
             self.seated_label = tk.Label(
                 status_top,
                 text=_format_seated(0.0, self.break_minutes if self.break_var.get() else 0.0),
-                font=("Sans", 8, "bold"),
+                font=(UI_FONT, 8, "bold"),
                 bg="#161b22",
                 fg=self.FG_SOFT,
                 padx=8,
@@ -824,7 +971,7 @@ def run_gui(args: argparse.Namespace) -> int:
             self.status_detail = tk.Label(
                 self.status_frame,
                 text="Sitúate frente a la webcam con hombros y cabeza visibles.",
-                font=("Sans", 9),
+                font=(UI_FONT, 9),
                 bg="#21262d",
                 fg=self.FG_SOFT,
                 anchor="w",
@@ -871,7 +1018,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 PREVIEW_HEIGHT // 2,
                 text="Buscando webcam...",
                 fill=muted,
-                font=("Sans", 11),
+                font=(UI_FONT, 11),
                 width=PREVIEW_WIDTH - 48,
                 justify="center",
             )
@@ -894,7 +1041,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 text="Capturas de avisos (0)",
                 bg=surface,
                 fg=fg,
-                font=("Sans", 9, "bold"),
+                font=(UI_FONT, 9, "bold"),
                 anchor="w",
             )
             self.cap_header.pack(fill="x")
@@ -904,7 +1051,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 text="Peor momento de cada aviso",
                 bg=surface,
                 fg=muted,
-                font=("Sans", 7),
+                font=(UI_FONT, 7),
                 anchor="w",
             )
             self.cap_sub.pack(fill="x", pady=(0, 5))
@@ -930,7 +1077,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 82,
                 text="Aún no hay capturas.\nSe guardará el peor momento\ncuando salte un aviso.",
                 fill=muted,
-                font=("Sans", 8),
+                font=(UI_FONT, 8),
                 width=200,
                 justify="center",
             )
@@ -940,7 +1087,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 text="—",
                 bg=surface,
                 fg=self.FG_SOFT,
-                font=("Sans", 8),
+                font=(UI_FONT, 8),
                 anchor="nw",
                 justify="left",
                 wraplength=218,
@@ -963,7 +1110,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 "highlightcolor": self.FOCUS_RING,
                 "padx": 6,
                 "pady": 3,
-                "font": ("Sans", 8, "bold"),
+                "font": (UI_FONT, 8, "bold"),
                 "cursor": "hand2",
             }
             self.cap_prev_btn = tk.Button(
@@ -973,7 +1120,7 @@ def run_gui(args: argparse.Namespace) -> int:
             self._tip(self.cap_prev_btn, "Captura más reciente (tecla ←)")
 
             self.cap_counter = tk.Label(
-                cap_nav, text="0/0", bg=surface, fg=muted, font=("Sans", 8), width=5
+                cap_nav, text="0/0", bg=surface, fg=muted, font=(UI_FONT, 8), width=5
             )
             self.cap_counter.pack(side="left")
 
@@ -999,7 +1146,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 highlightcolor="#f85149",
                 padx=6,
                 pady=3,
-                font=("Sans", 8, "bold"),
+                font=(UI_FONT, 8, "bold"),
                 cursor="hand2",
             )
             self.cap_clear_btn.pack(side="right")
@@ -1029,7 +1176,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 "highlightcolor": self.FOCUS_RING,
                 "padx": 10,
                 "pady": 6,
-                "font": ("Sans", 9, "bold"),
+                "font": (UI_FONT, 9, "bold"),
                 "cursor": "hand2",
             }
 
@@ -1048,7 +1195,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 highlightcolor="#ffffff",
                 padx=12,
                 pady=6,
-                font=("Sans", 9, "bold"),
+                font=(UI_FONT, 9, "bold"),
                 cursor="hand2",
             )
             self.cal_btn.pack(side="left", padx=(0, 6))
@@ -1093,6 +1240,15 @@ def run_gui(args: argparse.Namespace) -> int:
             self.help_btn.pack(side="right")
             self._tip(self.help_btn, "Guía rápida, leyenda de colores, atajos y privacidad.")
 
+            self.settings_btn = tk.Button(
+                controls, text="Ajustes (A)", command=self.open_settings, **btn_style
+            )
+            self.settings_btn.pack(side="right", padx=(0, 6))
+            self._tip(
+                self.settings_btn,
+                "Configura ritmo de avisos, backoff progresivo, primer aviso solo con timbre y márgenes (A).",
+            )
+
             self.test_btn = tk.Button(
                 controls, text="Probar aviso", command=self.test_alert, **btn_style
             )
@@ -1122,12 +1278,12 @@ def run_gui(args: argparse.Namespace) -> int:
                 "highlightthickness": 1,
                 "highlightbackground": surface,
                 "highlightcolor": self.FOCUS_RING,
-                "font": ("Sans", 9),
+                "font": (UI_FONT, 9),
                 "cursor": "hand2",
             }
 
             tk.Label(
-                options, text="Avisos:", bg=surface, fg=muted, font=("Sans", 8, "bold")
+                options, text="Avisos:", bg=surface, fg=muted, font=(UI_FONT, 8, "bold")
             ).pack(side="left", padx=(0, 6))
 
             chk_voice = tk.Checkbutton(
@@ -1164,16 +1320,16 @@ def run_gui(args: argparse.Namespace) -> int:
             )
 
             break_lbl = f"Pausa {int(self.break_minutes) if self.break_minutes > 0 else 40}m"
-            chk_break = tk.Checkbutton(
+            self.break_chk = tk.Checkbutton(
                 options,
                 text=break_lbl,
                 variable=self.break_var,
                 command=self.toggle_break_reminder,
                 **chk_style,
             )
-            chk_break.pack(side="left", padx=(8, 0))
+            self.break_chk.pack(side="left", padx=(8, 0))
             self._tip(
-                chk_break,
+                self.break_chk,
                 "Recuerda hacer una pausa breve tras llevar este tiempo sentado de forma continua.",
             )
 
@@ -1181,7 +1337,7 @@ def run_gui(args: argparse.Namespace) -> int:
             options2.pack(fill="x", pady=(2, 0))
 
             tk.Label(
-                options2, text="Sensibilidad:", bg=surface, fg=muted, font=("Sans", 9)
+                options2, text="Sensibilidad:", bg=surface, fg=muted, font=(UI_FONT, 9)
             ).pack(side="left", padx=(0, 4))
 
             sens_menu = tk.OptionMenu(
@@ -1196,7 +1352,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 highlightthickness=1,
                 highlightbackground=border,
                 highlightcolor=self.FOCUS_RING,
-                font=("Sans", 9),
+                font=(UI_FONT, 9),
                 cursor="hand2",
             )
             sens_menu["menu"].configure(bg="#21262d", fg=fg)
@@ -1207,7 +1363,7 @@ def run_gui(args: argparse.Namespace) -> int:
             )
 
             tk.Label(
-                options2, text="Frecuencia:", bg=surface, fg=muted, font=("Sans", 9)
+                options2, text="Frecuencia:", bg=surface, fg=muted, font=(UI_FONT, 9)
             ).pack(side="left", padx=(12, 4))
 
             fps_menu = tk.OptionMenu(
@@ -1225,7 +1381,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 highlightthickness=1,
                 highlightbackground=border,
                 highlightcolor=self.FOCUS_RING,
-                font=("Sans", 9),
+                font=(UI_FONT, 9),
                 cursor="hand2",
             )
             fps_menu["menu"].configure(bg="#21262d", fg=fg)
@@ -1234,7 +1390,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 fps_menu,
                 "Veces por segundo que se analiza tu postura (2 fps es ideal y gasta muy poco).",
             )
-            tk.Label(options2, text="veces/s", bg=surface, fg=muted, font=("Sans", 8)).pack(
+            tk.Label(options2, text="veces/s", bg=surface, fg=muted, font=(UI_FONT, 8)).pack(
                 side="left", padx=(3, 0)
             )
 
@@ -1243,7 +1399,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 text=self._info_text(),
                 bg=surface,
                 fg=muted,
-                font=("Sans", 8),
+                font=(UI_FONT, 8),
                 anchor="e",
             )
             self.info_label.pack(side="right")
@@ -1263,7 +1419,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 text="IA · Revisión ergonómica: pulsa «Revisar con IA (R)» o calibra (C) para valorar tu postura.",
                 bg=surface,
                 fg=muted,
-                font=("Sans", 8),
+                font=(UI_FONT, 8),
                 anchor="w",
                 justify="left",
                 wraplength=690,
@@ -1273,17 +1429,23 @@ def run_gui(args: argparse.Namespace) -> int:
             # 6) Leyenda discreta de atajos de teclado (H6, H7)
             footer = tk.Label(
                 self.root,
-                text="Atajos:  C Calibrar  ·  P Pausar  ·  V Vídeo  ·  R Revisar IA  ·  ←/→ Capturas  ·  Esc Cancelar / Salir  ·  Tab Navegar",
+                text="Atajos:  C Calibrar  ·  2 Cal. M2  ·  A Ajustes  ·  P Pausar  ·  V Vídeo  ·  R Revisar IA  ·  ←/→ Capturas  ·  Esc Salir",
                 bg=bg,
                 fg=muted,
-                font=("Sans", 7),
+                font=(UI_FONT, 7),
                 anchor="center",
             )
             footer.pack(fill="x", padx=12, pady=(0, 8))
 
         def _info_text(self, mode: Optional[str] = None) -> str:
-            if self.monitor.calibration:
-                cal_txt = f"Calibrado ({self.monitor.calibration.mode})"
+            c1 = self.monitor.calibration
+            c2 = self.monitor.secondary_calibration
+            if c1 and c2:
+                cal_txt = f"M{self.monitor.active_monitor} activo (M1 {c1.mode} · M2 {c2.mode})"
+            elif c1:
+                cal_txt = f"Calibrado ({c1.mode})"
+            elif c2:
+                cal_txt = f"Monitor 2 ({c2.mode})"
             elif mode == "oblicua":
                 cal_txt = "Vista oblicua (~30°) • pulsa C para calibrar"
             elif mode == "lateral":
@@ -1302,6 +1464,9 @@ def run_gui(args: argparse.Namespace) -> int:
             self.root.bind("V", lambda _e: self.toggle_video())
             self.root.bind("r", lambda _e: self.review_now_with_ai())
             self.root.bind("R", lambda _e: self.review_now_with_ai())
+            self.root.bind("a", lambda _e: self.open_settings())
+            self.root.bind("A", lambda _e: self.open_settings())
+            self.root.bind("2", lambda _e: self.start_calibration(slot=2))
             self.root.bind("<Left>", lambda _e: self.prev_capture())
             self.root.bind("<Right>", lambda _e: self.next_capture())
             self.root.bind("q", lambda _e: self.close())
@@ -1328,6 +1493,10 @@ def run_gui(args: argparse.Namespace) -> int:
                 self.toggle_pause()
 
         def _on_escape(self) -> None:
+            if self._settings_win is not None and self._settings_win.winfo_exists():
+                self._settings_win.destroy()
+                self._settings_win = None
+                return
             if self._help_win is not None and self._help_win.winfo_exists():
                 self._help_win.destroy()
                 self._help_win = None
@@ -1398,22 +1567,39 @@ def run_gui(args: argparse.Namespace) -> int:
             else:
                 self.start_calibration()
 
-        def start_calibration(self) -> None:
+        def start_calibration(self, slot: int = 1) -> None:
             if self._is_calibrating_any():
                 return
             if self.paused:
                 self.paused = False
                 self.pause_btn.configure(text="Pausar (P)")
+            self._pending_cal_slot = 2 if slot == 2 else 1
             self.worst_tracker.clear()
             self.cal_countdown_end = time.monotonic() + self.cal_total_countdown
             self._set_cal_button_active(True)
+            if self._pending_cal_slot == 2:
+                title = "●  Preparando calibración (monitor 2)..."
+                detail = "Mira cómodamente a tu segundo monitor con hombros sueltos (pulsa Esc para cancelar)."
+            else:
+                title = "●  Preparando calibración..."
+                detail = "Siéntate cómodo, con la mirada horizontal y hombros sueltos (pulsa Esc para cancelar)."
             self._set_banner(
                 "#153e66",
-                "●  Preparando calibración...",
-                "Siéntate cómodo, con la mirada horizontal y hombros sueltos (pulsa Esc para cancelar).",
+                title,
+                detail,
                 progress=0.05,
                 bar_color="#58a6ff",
             )
+
+        def clear_secondary_calibration(self) -> None:
+            try:
+                CALIBRATION_M2_PATH.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self.calibration_m2 = None
+            self.monitor.clear_secondary_calibration()
+            self._last_active_monitor = self.monitor.active_monitor
+            self.info_label.configure(text=self._info_text())
 
         def cancel_calibration(self) -> None:
             self.cal_countdown_end = None
@@ -1455,6 +1641,17 @@ def run_gui(args: argparse.Namespace) -> int:
                 sensitivity=self.monitor.sensitivity,
                 analysis_fps=self.analysis_fps,
                 show_video=bool(self.show_video),
+                grace_seconds=self.monitor.grace_seconds,
+                cooldown_seconds=self.monitor.cooldown_seconds,
+                recovery_seconds=self.monitor.recovery_seconds,
+                backoff_enabled=self.monitor.backoff_enabled,
+                cooldown_max_seconds=self.monitor.cooldown_max_seconds,
+                severity_weighted_grace=self.monitor.severity_weighted_grace,
+                soft_first_alert=self.monitor.soft_first_alert,
+                shoulder_margin_scale=self.monitor.shoulder_margin_scale,
+                combined_enabled=self.monitor.combined_enabled,
+                combined_sum_threshold=self.monitor.combined_sum_threshold,
+                break_minutes=self.break_minutes,
             )
             try:
                 self.prefs.save(CONFIG_PATH)
@@ -1493,7 +1690,7 @@ def run_gui(args: argparse.Namespace) -> int:
             self.capture_idx = max(0, min(self.capture_idx, total - 1))
             entry = self.captures[self.capture_idx]
             img_path = CAPTURES_DIR / entry.filename
-            bgr = cv2.imread(str(img_path))
+            bgr = read_image_bgr(img_path)
             if bgr is not None:
                 thumb = cv2.resize(bgr, (220, 165), interpolation=cv2.INTER_AREA)
                 rgb = cv2.cvtColor(thumb, cv2.COLOR_BGR2RGB)
@@ -1556,7 +1753,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 return
             entry = self.captures[self.capture_idx]
             img_path = CAPTURES_DIR / entry.filename
-            bgr = cv2.imread(str(img_path))
+            bgr = read_image_bgr(img_path)
             if bgr is None:
                 if self._zoom_img_lbl is not None:
                     self._zoom_img_lbl.configure(image="", text="Imagen no disponible")
@@ -1604,14 +1801,14 @@ def run_gui(args: argparse.Namespace) -> int:
             win.bind("<Right>", lambda _e: self.next_capture())
             self._zoom_win = win
 
-            self._zoom_img_lbl = tk.Label(win, bg="#0a0d12", fg=self.MUTED, font=("Sans", 10))
+            self._zoom_img_lbl = tk.Label(win, bg="#0a0d12", fg=self.MUTED, font=(UI_FONT, 10))
             self._zoom_img_lbl.pack(padx=10, pady=(10, 6))
 
             self._zoom_info_lbl = tk.Label(
                 win,
                 bg=self.BG,
                 fg=self.FG,
-                font=("Sans", 10),
+                font=(UI_FONT, 10),
                 justify="center",
             )
             self._zoom_info_lbl.pack(padx=10, pady=(0, 8))
@@ -1629,17 +1826,449 @@ def run_gui(args: argparse.Namespace) -> int:
                 "highlightbackground": self.BORDER,
                 "padx": 10,
                 "pady": 4,
-                "font": ("Sans", 9, "bold"),
+                "font": (UI_FONT, 9, "bold"),
                 "cursor": "hand2",
             }
             self._zoom_prev_btn = tk.Button(nav, text="◀ Más reciente", command=self.prev_capture, **zbtn)
             self._zoom_prev_btn.pack(side="left")
-            self._zoom_counter_lbl = tk.Label(nav, bg=self.BG, fg=self.MUTED, font=("Sans", 9))
+            self._zoom_counter_lbl = tk.Label(nav, bg=self.BG, fg=self.MUTED, font=(UI_FONT, 9))
             self._zoom_counter_lbl.pack(side="left", expand=True)
             self._zoom_next_btn = tk.Button(nav, text="Anterior ▶", command=self.next_capture, **zbtn)
             self._zoom_next_btn.pack(side="right")
 
             self._refresh_zoom_content()
+
+        def open_settings(self) -> None:
+            if self._settings_win is not None and self._settings_win.winfo_exists():
+                self._settings_win.lift()
+                self._settings_win.focus_force()
+                return
+
+            win = tk.Toplevel(self.root)
+            win.title("Ajustes de avisos — Monitor de Postura")
+            win.configure(bg=self.BG)
+            win.resizable(False, False)
+            win.bind("<Escape>", lambda _e: self._on_escape())
+            self._settings_win = win
+
+            def _close_win() -> None:
+                if self._settings_win is not None and self._settings_win.winfo_exists():
+                    self._settings_win.destroy()
+                self._settings_win = None
+
+            win.protocol("WM_DELETE_WINDOW", _close_win)
+
+            body = tk.Frame(
+                win,
+                bg=self.SURFACE,
+                padx=16,
+                pady=14,
+                highlightthickness=1,
+                highlightbackground=self.BORDER,
+            )
+            body.pack(padx=12, pady=12, fill="both", expand=True)
+
+            tk.Label(
+                body,
+                text="Ajustes de avisos y detección",
+                bg=self.SURFACE,
+                fg=self.FG,
+                font=(UI_FONT, 12, "bold"),
+                anchor="w",
+            ).pack(fill="x", pady=(0, 2))
+            tk.Label(
+                body,
+                text="Pensado para usar el monitor durante horas sin fatiga de alarmas. Los cambios se guardan en configuracion.json.",
+                bg=self.SURFACE,
+                fg=self.MUTED,
+                font=(UI_FONT, 8),
+                anchor="w",
+                wraplength=490,
+                justify="left",
+            ).pack(fill="x", pady=(0, 10))
+
+            # Variables locales del modal
+            grace_var = tk.StringVar(value=f"{self.monitor.grace_seconds:.0f}")
+            cooldown_var = tk.StringVar(value=f"{self.monitor.cooldown_seconds:.0f}")
+            recovery_var = tk.StringVar(value=f"{self.monitor.recovery_seconds:.0f}")
+            backoff_var = tk.BooleanVar(value=self.monitor.backoff_enabled)
+            cooldown_max_var = tk.StringVar(value=f"{self.monitor.cooldown_max_seconds:.0f}")
+            break_min_var = tk.StringVar(value=f"{self.break_minutes:.0f}")
+            sev_grace_var = tk.BooleanVar(value=self.monitor.severity_weighted_grace)
+            soft_first_var = tk.BooleanVar(value=self.monitor.soft_first_alert)
+            sh_margin_var = tk.StringVar(value=f"{self.monitor.shoulder_margin_scale:.1f}")
+            combined_var = tk.BooleanVar(value=self.monitor.combined_enabled)
+            combined_sum_var = tk.StringVar(value=f"{self.monitor.combined_sum_threshold:.2f}")
+
+            spin_style = {
+                "bg": "#0d1117",
+                "fg": self.FG,
+                "buttonbackground": "#21262d",
+                "insertbackground": self.FG,
+                "relief": "flat",
+                "highlightthickness": 1,
+                "highlightbackground": self.BORDER,
+                "highlightcolor": self.FOCUS_RING,
+                "disabledbackground": "#161b22",
+                "disabledforeground": "#5c6670",
+                "font": (UI_FONT, 9),
+                "width": 7,
+                "justify": "right",
+            }
+            chk_style = {
+                "bg": self.SURFACE,
+                "fg": self.FG_SOFT,
+                "selectcolor": "#0d1117",
+                "activebackground": self.SURFACE,
+                "activeforeground": self.FG,
+                "highlightthickness": 1,
+                "highlightbackground": self.SURFACE,
+                "highlightcolor": self.FOCUS_RING,
+                "font": (UI_FONT, 9),
+                "cursor": "hand2",
+                "anchor": "w",
+            }
+            pbtn_style = {
+                "bg": "#21262d",
+                "fg": self.FG,
+                "activebackground": "#30363d",
+                "activeforeground": self.FG,
+                "relief": "flat",
+                "highlightthickness": 1,
+                "highlightbackground": self.BORDER,
+                "highlightcolor": self.FOCUS_RING,
+                "padx": 10,
+                "pady": 4,
+                "font": (UI_FONT, 8, "bold"),
+                "cursor": "hand2",
+            }
+
+            def _safe_float(raw: str, fallback: float) -> float:
+                try:
+                    return float(str(raw).replace(",", ".").strip())
+                except ValueError:
+                    return fallback
+
+            def _update_summary() -> None:
+                cmax_spin.configure(state="normal" if backoff_var.get() else "disabled")
+                comb_spin.configure(state="normal" if combined_var.get() else "disabled")
+
+                margin = max(1.0, min(2.5, _safe_float(sh_margin_var.get(), self.monitor.shoulder_margin_scale)))
+                preset = PRESETS.get(self.monitor.sensitivity, PRESETS["normal"])
+                eff_sh_pct = preset.shrug_neck_drop_pct * margin * 100.0
+                sh_hint_lbl.configure(
+                    text=f"→ {eff_sh_pct:.1f}% en «{self.monitor.sensitivity}»"
+                )
+
+                g = max(5.0, _safe_float(grace_var.get(), self.monitor.grace_seconds))
+                cd = max(15.0, _safe_float(cooldown_var.get(), self.monitor.cooldown_seconds))
+                cmax = max(cd, _safe_float(cooldown_max_var.get(), self.monitor.cooldown_max_seconds))
+                mode_txt = "solo timbre" if soft_first_var.get() else "aviso completo"
+                sev_txt = " (ajustado por severidad)" if sev_grace_var.get() else ""
+                if backoff_var.get() and cmax > cd:
+                    steps = [cd]
+                    cur = cd
+                    while cur < cmax and len(steps) < 3:
+                        cur = min(cmax, cur * 2.0)
+                        steps.append(cur)
+                    seq = " → ".join(f"{s / 60.0:.0f} min" if s >= 60 else f"{s:.0f} s" for s in steps)
+                    cd_txt = f"espera progresiva ({seq})"
+                else:
+                    cd_label = f"{cd / 60.0:.1f} min" if cd >= 60 else f"{cd:.0f} s"
+                    cd_txt = f"repetición cada {cd_label}"
+                summary_lbl.configure(
+                    text=f"Resumen: 1.º {mode_txt} a los ~{g:.0f} s{sev_txt}; luego {cd_txt}."
+                )
+
+            def _apply_profile(name: str) -> None:
+                prof = ALERT_PROFILES.get(name)
+                if not prof:
+                    return
+                grace_var.set(f"{float(prof['grace_seconds']):.0f}")
+                cooldown_var.set(f"{float(prof['cooldown_seconds']):.0f}")
+                recovery_var.set(f"{float(prof['recovery_seconds']):.0f}")
+                backoff_var.set(bool(prof["backoff_enabled"]))
+                cooldown_max_var.set(f"{float(prof['cooldown_max_seconds']):.0f}")
+                sev_grace_var.set(bool(prof["severity_weighted_grace"]))
+                soft_first_var.set(bool(prof["soft_first_alert"]))
+                sh_margin_var.set(f"{float(prof['shoulder_margin_scale']):.1f}")
+                combined_var.set(bool(prof["combined_enabled"]))
+                combined_sum_var.set(f"{float(prof['combined_sum_threshold']):.2f}")
+                _update_summary()
+
+            # 1) Perfiles rápidos
+            tk.Label(
+                body, text="Perfil rápido de avisos", bg=self.SURFACE, fg="#58a6ff",
+                font=(UI_FONT, 9, "bold"), anchor="w"
+            ).pack(fill="x", pady=(0, 4))
+            prof_row = tk.Frame(body, bg=self.SURFACE)
+            prof_row.pack(fill="x", pady=(0, 10))
+            tk.Button(
+                prof_row, text="Pruebas / Frecuente",
+                command=lambda: _apply_profile("frecuente"), **pbtn_style
+            ).pack(side="left", padx=(0, 6))
+            tk.Button(
+                prof_row, text="Jornada (recomendado)",
+                command=lambda: _apply_profile("jornada"),
+                bg="#153e66", fg="#d2e9ff", activebackground="#1f5388", activeforeground="#ffffff",
+                relief="flat", highlightthickness=1, highlightbackground="#388bfd",
+                padx=10, pady=4, font=(UI_FONT, 8, "bold"), cursor="hand2",
+            ).pack(side="left", padx=(0, 6))
+            tk.Button(
+                prof_row, text="Muy relajado",
+                command=lambda: _apply_profile("relajado"), **pbtn_style
+            ).pack(side="left")
+
+            # 2) Ritmo de avisos
+            tk.Label(
+                body, text="Ritmo de avisos", bg=self.SURFACE, fg="#58a6ff",
+                font=(UI_FONT, 9, "bold"), anchor="w"
+            ).pack(fill="x", pady=(2, 4))
+            grid1 = tk.Frame(body, bg=self.SURFACE)
+            grid1.pack(fill="x", pady=(0, 6))
+
+            def _row_spin(parent: tk.Frame, row: int, label: str, var: tk.StringVar,
+                          lo: float, hi: float, inc: float, fmt: str = "") -> tk.Spinbox:
+                tk.Label(
+                    parent, text=label, bg=self.SURFACE, fg=self.FG_SOFT,
+                    font=(UI_FONT, 9), anchor="w"
+                ).grid(row=row, column=0, sticky="w", pady=2, padx=(0, 12))
+                kw: dict[str, object] = {
+                    "from_": lo, "to": hi, "increment": inc, "textvariable": var,
+                    "command": _update_summary, **spin_style
+                }
+                if fmt:
+                    kw["format"] = fmt
+                sp = tk.Spinbox(parent, **kw)
+                sp.grid(row=row, column=1, sticky="e", pady=2)
+                sp.bind("<KeyRelease>", lambda _e: _update_summary())
+                return sp
+
+            _row_spin(grid1, 0, "Tiempo de gracia antes del aviso (s):", grace_var, 5, 600, 5)
+            _row_spin(grid1, 1, "Espera mínima global entre avisos (s):", cooldown_var, 15, 3600, 15)
+            _row_spin(grid1, 2, "Recuperación para reiniciar episodio (s):", recovery_var, 1, 60, 1)
+            _row_spin(grid1, 3, "Recordatorio de pausa activa (min, 0=off):", break_min_var, 0, 180, 5)
+            grid1.columnconfigure(0, weight=1)
+
+            bk_row = tk.Frame(body, bg=self.SURFACE)
+            bk_row.pack(fill="x", pady=(0, 8))
+            tk.Checkbutton(
+                bk_row,
+                text="Espaciado progresivo si persiste (backoff ×2)",
+                variable=backoff_var,
+                command=_update_summary,
+                **chk_style,
+            ).pack(side="left")
+            tk.Label(
+                bk_row, text="Tope (s):", bg=self.SURFACE, fg=self.MUTED, font=(UI_FONT, 8)
+            ).pack(side="right", padx=(6, 0))
+            cmax_spin = tk.Spinbox(
+                bk_row, from_=60, to=7200, increment=60,
+                textvariable=cooldown_max_var, command=_update_summary, **spin_style
+            )
+            cmax_spin.pack(side="right")
+            cmax_spin.bind("<KeyRelease>", lambda _e: _update_summary())
+
+            # 3) Escalado e intensidad
+            tk.Label(
+                body, text="Escalado e intensidad", bg=self.SURFACE, fg="#58a6ff",
+                font=(UI_FONT, 9, "bold"), anchor="w"
+            ).pack(fill="x", pady=(2, 4))
+            tk.Checkbutton(
+                body,
+                text="Adaptar gracia a la severidad (leve tarda más, marcado antes)",
+                variable=sev_grace_var,
+                command=_update_summary,
+                **chk_style,
+            ).pack(fill="x", pady=1)
+            tk.Checkbutton(
+                body,
+                text="Primer aviso del episodio solo con timbre (sin voz)",
+                variable=soft_first_var,
+                command=_update_summary,
+                **chk_style,
+            ).pack(fill="x", pady=(1, 8))
+
+            # 4) Márgenes de detección
+            tk.Label(
+                body, text="Márgenes de detección (movimiento natural)", bg=self.SURFACE, fg="#58a6ff",
+                font=(UI_FONT, 9, "bold"), anchor="w"
+            ).pack(fill="x", pady=(2, 4))
+            sh_row = tk.Frame(body, bg=self.SURFACE)
+            sh_row.pack(fill="x", pady=2)
+            tk.Label(
+                sh_row, text="Margen para «Hombros tensos / subidos» (×):",
+                bg=self.SURFACE, fg=self.FG_SOFT, font=(UI_FONT, 9), anchor="w"
+            ).pack(side="left")
+            sh_hint_lbl = tk.Label(
+                sh_row, text="", bg=self.SURFACE, fg=self.MUTED, font=(UI_FONT, 8)
+            )
+            sh_hint_lbl.pack(side="right", padx=(8, 0))
+            sh_spin = tk.Spinbox(
+                sh_row, from_=1.0, to=2.5, increment=0.1, format="%.1f",
+                textvariable=sh_margin_var, command=_update_summary, **spin_style
+            )
+            sh_spin.pack(side="right")
+            sh_spin.bind("<KeyRelease>", lambda _e: _update_summary())
+
+            comb_row = tk.Frame(body, bg=self.SURFACE)
+            comb_row.pack(fill="x", pady=(2, 8))
+            tk.Checkbutton(
+                comb_row,
+                text="Evaluación combinada multipunto",
+                variable=combined_var,
+                command=_update_summary,
+                **chk_style,
+            ).pack(side="left")
+            comb_spin = tk.Spinbox(
+                comb_row, from_=1.40, to=2.20, increment=0.05, format="%.2f",
+                textvariable=combined_sum_var, command=_update_summary, **spin_style
+            )
+            comb_spin.pack(side="right")
+            comb_spin.bind("<KeyRelease>", lambda _e: _update_summary())
+            tk.Label(
+                comb_row, text="Umbral:", bg=self.SURFACE, fg=self.MUTED, font=(UI_FONT, 8)
+            ).pack(side="right", padx=(6, 4))
+
+            # 5) Segundo monitor (2 pantallas)
+            tk.Label(
+                body, text="Segundo monitor (2 pantallas)", bg=self.SURFACE, fg="#58a6ff",
+                font=(UI_FONT, 9, "bold"), anchor="w"
+            ).pack(fill="x", pady=(2, 4))
+            m2_row = tk.Frame(body, bg=self.SURFACE)
+            m2_row.pack(fill="x", pady=(0, 8))
+            m2_status_lbl = tk.Label(
+                m2_row, text="", bg=self.SURFACE, fg=self.FG_SOFT, font=(UI_FONT, 9), anchor="w"
+            )
+            m2_status_lbl.pack(side="left", fill="x", expand=True)
+
+            def _refresh_m2_row() -> None:
+                c2 = self.monitor.secondary_calibration
+                if c2 is not None:
+                    m2_status_lbl.configure(text=f"Monitor 2: calibrado ({c2.mode})")
+                    m2_del_btn.configure(state="normal")
+                else:
+                    m2_status_lbl.configure(text="Monitor 2: sin calibrar")
+                    m2_del_btn.configure(state="disabled")
+
+            def _cal_m2() -> None:
+                _close_win()
+                self.start_calibration(slot=2)
+
+            def _del_m2() -> None:
+                self.clear_secondary_calibration()
+                _refresh_m2_row()
+
+            m2_del_btn = tk.Button(
+                m2_row,
+                text="Borrar monitor 2",
+                command=_del_m2,
+                bg="#21262d",
+                fg="#ff9b96",
+                activebackground="#4c1f1f",
+                activeforeground="#ffd8d6",
+                disabledforeground="#5c6670",
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=self.BORDER,
+                highlightcolor="#f85149",
+                padx=8,
+                pady=4,
+                font=(UI_FONT, 8, "bold"),
+                cursor="hand2",
+            )
+            m2_del_btn.pack(side="right")
+            tk.Button(
+                m2_row,
+                text="Calibrar monitor 2 (2)",
+                command=_cal_m2,
+                **pbtn_style,
+            ).pack(side="right", padx=(0, 6))
+            _refresh_m2_row()
+
+            # 6) Resumen en vivo
+            summary_lbl = tk.Label(
+                body,
+                text="",
+                bg="#0d1117",
+                fg="#d2e9ff",
+                font=(UI_FONT, 8),
+                anchor="w",
+                justify="left",
+                wraplength=480,
+                padx=10,
+                pady=7,
+                highlightthickness=1,
+                highlightbackground="#1f3b5c",
+            )
+            summary_lbl.pack(fill="x", pady=(2, 12))
+
+            def _apply_and_save() -> None:
+                raw = {
+                    "voice": bool(self.voice_var.get()),
+                    "sound": bool(self.sound_var.get()),
+                    "ai_on_cal": bool(self.ai_on_cal_var.get()),
+                    "sensitivity": self.monitor.sensitivity,
+                    "analysis_fps": self.analysis_fps,
+                    "show_video": bool(self.show_video),
+                    "grace_seconds": _safe_float(grace_var.get(), self.monitor.grace_seconds),
+                    "cooldown_seconds": _safe_float(cooldown_var.get(), self.monitor.cooldown_seconds),
+                    "recovery_seconds": _safe_float(recovery_var.get(), self.monitor.recovery_seconds),
+                    "backoff_enabled": bool(backoff_var.get()),
+                    "cooldown_max_seconds": _safe_float(cooldown_max_var.get(), self.monitor.cooldown_max_seconds),
+                    "severity_weighted_grace": bool(sev_grace_var.get()),
+                    "soft_first_alert": bool(soft_first_var.get()),
+                    "shoulder_margin_scale": _safe_float(sh_margin_var.get(), self.monitor.shoulder_margin_scale),
+                    "combined_enabled": bool(combined_var.get()),
+                    "combined_sum_threshold": _safe_float(combined_sum_var.get(), self.monitor.combined_sum_threshold),
+                    "break_minutes": _safe_float(break_min_var.get(), self.break_minutes),
+                    "break_enabled": bool(self.break_var.get()) and _safe_float(break_min_var.get(), self.break_minutes) > 0,
+                }
+                new_prefs = UserPreferences.from_dict(raw)
+                self.break_minutes = new_prefs.break_minutes
+                self.break_var.set(new_prefs.break_enabled)
+                self.break_chk.configure(
+                    text=f"Pausa {int(self.break_minutes) if self.break_minutes > 0 else 40}m"
+                )
+                self.monitor.apply_preferences(new_prefs)
+                self._update_seated_badge(self._last_seated_seconds)
+                self.info_label.configure(text=self._info_text())
+                self._save_preferences()
+                _close_win()
+
+            # 6) Botones inferiores
+            btn_row = tk.Frame(body, bg=self.SURFACE)
+            btn_row.pack(fill="x")
+            tk.Button(
+                btn_row,
+                text="Restablecer recomendados",
+                command=lambda: _apply_profile("jornada"),
+                **pbtn_style,
+            ).pack(side="left")
+            tk.Button(
+                btn_row,
+                text="Aplicar y guardar",
+                command=_apply_and_save,
+                bg=self.ACCENT,
+                fg="#ffffff",
+                activebackground=self.ACCENT_HOVER,
+                activeforeground="#ffffff",
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=self.ACCENT_HOVER,
+                padx=12,
+                pady=5,
+                font=(UI_FONT, 9, "bold"),
+                cursor="hand2",
+            ).pack(side="right")
+            tk.Button(
+                btn_row,
+                text="Cancelar (Esc)",
+                command=_close_win,
+                **pbtn_style,
+            ).pack(side="right", padx=(0, 6))
+
+            _update_summary()
 
         def show_help(self) -> None:
             if self._help_win is not None and self._help_win.winfo_exists():
@@ -1657,27 +2286,27 @@ def run_gui(args: argparse.Namespace) -> int:
             body.pack(padx=12, pady=12, fill="both", expand=True)
 
             tk.Label(
-                body, text="Guía rápida", bg=self.SURFACE, fg=self.FG, font=("Sans", 12, "bold"), anchor="w"
+                body, text="Guía rápida", bg=self.SURFACE, fg=self.FG, font=(UI_FONT, 12, "bold"), anchor="w"
             ).pack(fill="x", pady=(0, 8))
 
             sections = [
                 ("Cómo calibrar (C)",
                  "Siéntate cómodo apoyado en el respaldo, hombros sueltos y mirada horizontal al monitor. Pulsa C y quédate quieto unos segundos."),
                 ("Colores y símbolos de estado",
-                 "✓ Verde: postura correcta  ·  ⚠ Ámbar: atención (acumulando tiempo hacia los 30 s)  ·  ! Rojo: aviso activo  ·  ● Azul: calibrando  ·  ○/⏸ Gris: sin persona o pausa."),
+                 "✓ Verde: postura correcta  ·  ⚠ Ámbar: atención (acumulando tiempo hacia el aviso)  ·  ! Rojo: aviso activo  ·  ● Azul: calibrando  ·  ○/⏸ Gris: sin persona o pausa."),
                 ("Capturas y avisos",
-                 "Cuando mantienes una mala postura ~30 s, salta el aviso y se guarda el peor momento de ese episodio en el panel lateral (hasta 20 recientes). Además, te recuerda hacer una pausa breve tras 40 min sentado."),
+                 f"El tiempo de gracia ({int(self.monitor.grace_seconds)} s), la espera mínima ({int(self.monitor.cooldown_seconds)} s), el backoff progresivo y el primer aviso solo con timbre se configuran en Ajustes (A). Al avisar se guarda el peor momento del episodio (hasta 20 recientes)."),
                 ("Privacidad",
                  "La vigilancia continua ocurre 100 % en tu equipo. Solo se envía una foto temporal a la IA si activas «Validar cal. con IA» o pulsas «Revisar con IA (R)», y se borra al instante."),
                 ("Atajos de teclado",
-                 "C Calibrar · P Pausar/Reanudar · V Ocultar/Mostrar vídeo · R Revisar IA · ←/→ Navegar capturas · Esc Cerrar modal / Cancelar calibración / Salir · Tab Navegar controles."),
+                 "C Calibrar · 2 Calibrar monitor 2 · A Ajustes · P Pausar/Reanudar · V Ocultar/Mostrar vídeo · R Revisar IA · ←/→ Navegar capturas · Esc Cerrar/Salir · Tab Navegar controles."),
             ]
             for title, text in sections:
                 tk.Label(
-                    body, text=title, bg=self.SURFACE, fg="#58a6ff", font=("Sans", 9, "bold"), anchor="w"
+                    body, text=title, bg=self.SURFACE, fg="#58a6ff", font=(UI_FONT, 9, "bold"), anchor="w"
                 ).pack(fill="x", pady=(6, 1))
                 tk.Label(
-                    body, text=text, bg=self.SURFACE, fg=self.FG_SOFT, font=("Sans", 9),
+                    body, text=text, bg=self.SURFACE, fg=self.FG_SOFT, font=(UI_FONT, 9),
                     anchor="w", justify="left", wraplength=440,
                 ).pack(fill="x")
 
@@ -1685,7 +2314,7 @@ def run_gui(args: argparse.Namespace) -> int:
                 body, text="Cerrar (Esc)", command=win.destroy,
                 bg="#21262d", fg=self.FG, activebackground="#30363d", activeforeground=self.FG,
                 relief="flat", highlightthickness=1, highlightbackground=self.BORDER,
-                padx=14, pady=5, font=("Sans", 9, "bold"), cursor="hand2",
+                padx=14, pady=5, font=(UI_FONT, 9, "bold"), cursor="hand2",
             ).pack(anchor="e", pady=(12, 0))
 
         def toggle_break_reminder(self) -> None:
@@ -1833,14 +2462,15 @@ def run_gui(args: argparse.Namespace) -> int:
             self.info_label.configure(text=self._info_text())
             if cap is None:
                 self.next_cam_retry = now + 3.0
+                cam_lbl = _camera_label(idx, name)
                 self._set_banner(
                     "#21262d",
                     "○  Sin webcam disponible",
-                    f"No hay señal en /dev/video{idx} ({name}). Conecta tu webcam o comprueba permisos.",
+                    f"No hay señal en {cam_lbl}. Conecta tu webcam o comprueba permisos.",
                 )
                 if self.show_video:
                     self._show_canvas_message(
-                        f"Esperando webcam física (/dev/video{idx}: {name}).\n"
+                        f"Esperando webcam física ({cam_lbl}).\n"
                         "En cuanto la conectes se activará automáticamente."
                     )
                 return False
@@ -1897,7 +2527,7 @@ def run_gui(args: argparse.Namespace) -> int:
                                     self._cached_landmarks,
                                     self._cached_eval,
                                     self._cached_status,
-                                    calibration=self.monitor.calibration,
+                                    calibration=self.monitor.active_calibration,
                                 )
                             )
                         self._after_id = self.root.after(delay_ms, self._tick)
@@ -1917,10 +2547,16 @@ def run_gui(args: argparse.Namespace) -> int:
                             self._cached_status = "calibrando"
                             self._cached_eval = None
                             pct = 0.5 * (1.0 - rem / max(0.1, self.cal_total_countdown))
+                            slot_lbl = " (monitor 2)" if self._pending_cal_slot == 2 else ""
+                            cal_hint = (
+                                "Mira cómodamente a tu segundo monitor con hombros sueltos (Esc cancela)."
+                                if self._pending_cal_slot == 2
+                                else "Mantén la espalda cómoda, hombros sueltos y mirada horizontal (Esc cancela)."
+                            )
                             self._set_banner(
                                 "#153e66",
-                                f"●  Calibrando en {rem:.1f} s...",
-                                "Mantén la espalda cómoda, hombros sueltos y mirada horizontal (Esc cancela).",
+                                f"●  Calibrando{slot_lbl} en {rem:.1f} s...",
+                                cal_hint,
                                 progress=pct,
                                 bar_color="#58a6ff",
                             )
@@ -1931,31 +2567,47 @@ def run_gui(args: argparse.Namespace) -> int:
                             self._after_id = self.root.after(delay_ms, self._tick)
                             return
                         self.cal_countdown_end = None
-                        self.monitor.start_calibration(now, duration=self.cal_total_capture)
+                        self.monitor.start_calibration(
+                            now,
+                            duration=self.cal_total_capture,
+                            slot=self._pending_cal_slot,
+                        )
 
                     if self.monitor.is_calibrating:
                         self._cached_status = "calibrando"
                         self._cached_eval = None
                         self.monitor.add_calibration_sample(metrics)
                         rem = self.monitor.calibration_remaining(now)
+                        slot = self.monitor.calibrating_slot
                         if rem <= 0:
                             cal = self.monitor.finish_calibration()
                             self._set_cal_button_active(False)
                             if cal is not None:
-                                cal.save(CALIBRATION_PATH)
+                                if slot == 2:
+                                    cal.save(CALIBRATION_M2_PATH)
+                                    self.calibration_m2 = cal
+                                    ok_title = "✓  Calibración de monitor 2 guardada"
+                                    warn_title = "⚠  Calibración de monitor 2 guardada (con avisos)"
+                                else:
+                                    cal.save(CALIBRATION_PATH)
+                                    self.calibration = cal
+                                    ok_title = "✓  Calibración guardada"
+                                    warn_title = "⚠  Calibración guardada (con avisos)"
+                                self._last_active_monitor = self.monitor.active_monitor
                                 cal_warns = audit_calibration(cal)
                                 if cal_warns:
                                     self._set_banner(
                                         "#5c4308",
-                                        "⚠  Calibración guardada (con avisos)",
-                                        " • ".join(cal_warns) + " — pulsa C si quieres repetirla.",
+                                        warn_title,
+                                        " • ".join(cal_warns)
+                                        + (" — pulsa 2 si quieres repetirla." if slot == 2 else " — pulsa C si quieres repetirla."),
                                         progress=1.0,
                                         bar_color="#d29922",
                                     )
                                 else:
                                     self._set_banner(
                                         "#14462a",
-                                        "✓  Calibración guardada",
+                                        ok_title,
                                         f"Referencia registrada en modo {cal.mode}.",
                                         progress=1.0,
                                         bar_color="#3fb950",
@@ -1963,17 +2615,19 @@ def run_gui(args: argparse.Namespace) -> int:
                                 if self.ai_on_cal_var.get():
                                     self._trigger_ai_review(is_calibration=True)
                             else:
+                                retry_key = "2" if slot == 2 else "C"
                                 self._set_banner(
                                     "#5c4308",
                                     "⚠  No se pudo calibrar",
-                                    "No se detectaron hombros/cabeza. Mejora la luz y vuelve a pulsar C.",
+                                    f"No se detectaron hombros/cabeza. Mejora la luz y vuelve a pulsar {retry_key}.",
                                 )
                             self.info_label.configure(text=self._info_text())
                         else:
                             pct = 0.5 + 0.5 * (1.0 - rem / max(0.1, self.cal_total_capture))
+                            slot_lbl = "monitor 2" if slot == 2 else "postura de referencia"
                             self._set_banner(
                                 "#153e66",
-                                f"●  Capturando postura de referencia ({rem:.1f} s)...",
+                                f"●  Capturando {slot_lbl} ({rem:.1f} s)...",
                                 "Quédate quieto un momento (pulsa Esc para cancelar).",
                                 progress=pct,
                                 bar_color="#58a6ff",
@@ -1985,6 +2639,9 @@ def run_gui(args: argparse.Namespace) -> int:
                     else:
                         upd = self.monitor.update(metrics, now)
                         self._update_seated_badge(upd.seated_seconds)
+                        if upd.active_monitor != self._last_active_monitor:
+                            self._last_active_monitor = upd.active_monitor
+                            self.info_label.configure(text=self._info_text())
                         _track_worst_frame(
                             self.worst_tracker,
                             self.monitor,
@@ -1995,7 +2652,7 @@ def run_gui(args: argparse.Namespace) -> int:
                         )
                         self._cached_status = upd.status
                         self._cached_eval = upd.evaluation
-                        if upd.metrics is not None and not self.monitor.calibration:
+                        if upd.metrics is not None and not self.monitor.active_calibration:
                             self.info_label.configure(text=self._info_text(upd.metrics.mode))
                         if upd.status == "ok":
                             self._set_banner(
@@ -2039,18 +2696,19 @@ def run_gui(args: argparse.Namespace) -> int:
                                 cap_landmarks,
                                 cap_eval,
                                 "alerta",
-                                calibration=self.monitor.calibration,
+                                calibration=self.monitor.active_calibration,
                             )
                             saved = save_alert_capture(alert_frame, cap_eval.issues)
                             if saved is not None:
                                 self.captures = load_capture_history()
                                 self.capture_idx = 0
                                 self._refresh_capture_panel()
+                            is_soft = upd.alert_level == "suave"
                             send_alert(
                                 cap_eval.issues,
                                 use_notify=self.notify_enabled,
-                                use_sound=self.sound_var.get(),
-                                use_voice=self.voice_var.get(),
+                                use_sound=True if is_soft else self.sound_var.get(),
+                                use_voice=False if is_soft else self.voice_var.get(),
                             )
 
                         if upd.should_break_remind:
@@ -2068,7 +2726,7 @@ def run_gui(args: argparse.Namespace) -> int:
                                     landmarks,
                                     upd.evaluation,
                                     upd.status,
-                                    calibration=self.monitor.calibration,
+                                    calibration=self.monitor.active_calibration,
                                 )
                             )
 
@@ -2113,14 +2771,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--grace",
         type=float,
-        default=30.0,
-        help="Segundos seguidos de mala postura antes de avisar (por defecto: 30).",
+        default=60.0,
+        help="Segundos seguidos de mala postura antes de avisar (por defecto: 60).",
     )
     parser.add_argument(
         "--cooldown",
         type=float,
-        default=60.0,
-        help="Segundos mínimos entre avisos repetidos (por defecto: 60).",
+        default=180.0,
+        help="Segundos mínimos globales entre avisos (por defecto: 180).",
     )
     parser.add_argument(
         "--break-minutes",
@@ -2170,7 +2828,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--no-notify",
         action="store_true",
-        help="Desactiva las notificaciones del sistema (notify-send).",
+        help="Desactiva las notificaciones del sistema.",
     )
     parser.add_argument(
         "--voice",

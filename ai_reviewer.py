@@ -6,13 +6,15 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-import cv2
 import numpy as np
+
+from captures import write_jpeg
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_AI_MODEL = "gemini-helium-low"
@@ -54,9 +56,19 @@ def find_agy_bin() -> Optional[str]:
     found = shutil.which("agy")
     if found:
         return found
-    candidate = Path.home() / ".local" / "bin" / "agy"
-    if candidate.is_file() and os.access(candidate, os.X_OK):
-        return str(candidate)
+    candidates = [
+        Path.home() / ".local" / "bin" / ("agy.exe" if sys.platform == "win32" else "agy"),
+    ]
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            candidates.append(Path(appdata) / "npm" / "agy.cmd")
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        if local_appdata:
+            candidates.append(Path(local_appdata) / "Programs" / "agy" / "agy.exe")
+    for candidate in candidates:
+        if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
+            return str(candidate)
     return None
 
 
@@ -199,14 +211,23 @@ def review_posture_image(
         str(img.parent),
     ]
 
+    sub_kwargs: dict[str, object] = {}
+    if sys.platform == "win32":
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if flags:
+            sub_kwargs["creationflags"] = flags
+
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(img.parent),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout_s + 10,
+            **sub_kwargs,
         )
     except subprocess.TimeoutExpired:
         return AIReviewResult(
@@ -251,13 +272,13 @@ def review_frame_async(
     def _worker() -> None:
         tmp_img = BASE_DIR / f".tmp_ai_review_{os.getpid()}.jpg"
         try:
-            ok = cv2.imwrite(str(tmp_img), frame_copy, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+            ok = write_jpeg(tmp_img, frame_copy, quality=88)
             if not ok:
                 result = AIReviewResult(
                     ok=False,
                     calidad="error",
                     resumen="No se pudo preparar la imagen temporal.",
-                    error="cv2.imwrite failed",
+                    error="write_jpeg failed",
                 )
             else:
                 result = review_posture_image(
@@ -268,7 +289,10 @@ def review_frame_async(
                     model=model,
                 )
         finally:
-            tmp_img.unlink(missing_ok=True)
+            try:
+                tmp_img.unlink(missing_ok=True)
+            except OSError:
+                pass
             _REVIEW_LOCK.release()
 
         callback(result)

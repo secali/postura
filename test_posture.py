@@ -195,6 +195,9 @@ class PostureCoreTests(unittest.TestCase):
             recovery_seconds=2.0,
             cooldown_seconds=30.0,
             ema_alpha=1.0,
+            backoff_enabled=False,
+            severity_weighted_grace=False,
+            soft_first_alert=False,
         )
 
         # Buena postura inicial
@@ -239,9 +242,16 @@ class PostureCoreTests(unittest.TestCase):
         self.assertEqual(monitor.update(good, 60.0).status, "ok")
         self.assertEqual(monitor.update(good, 62.5).status, "ok")
 
-        # Nueva mala postura requiere nuevo periodo de gracia antes de alertar
+        # Nueva mala postura requiere nuevo periodo de gracia y respeta el cooldown global
         self.assertEqual(monitor.update(bad, 63.0).status, "advertencia")
-        self.assertTrue(monitor.update(bad, 71.5).should_alert)
+        u_blocked = monitor.update(bad, 71.5)
+        self.assertEqual(u_blocked.status, "alerta")
+        self.assertFalse(u_blocked.should_alert)
+        self.assertGreater(u_blocked.cooldown_remaining, 0.0)
+        # Pasado el cooldown global (57 + 30 = 87 s) sí vuelve a avisar
+        u_after = monitor.update(bad, 87.5)
+        self.assertTrue(u_after.should_alert)
+        self.assertEqual(u_after.alert_level, "completo")
 
     def test_oblique_upright_posture_uncalibrated(self) -> None:
         # Coordenadas reales de una cámara a ~30° (mirando hacia la izquierda en imagen espejo)
@@ -704,6 +714,7 @@ class PostureCoreTests(unittest.TestCase):
             recovery_seconds=2.5,
             cooldown_seconds=60.0,
             ema_alpha=1.0,
+            severity_weighted_grace=False,
         )
         mon.start_calibration(0.0, 1.0)
         mon.add_calibration_sample(base_m)
@@ -968,7 +979,12 @@ class PostureCoreTests(unittest.TestCase):
         self.assertEqual(res_err.calidad, "error")
 
     def test_tts_format_and_piper_synthesis(self) -> None:
-        from tts_engine import format_spoken_message, synthesize_to_wav
+        from tts_engine import (
+            VOICE_MODEL,
+            format_spoken_message,
+            resolve_piper_bin,
+            synthesize_to_wav,
+        )
 
         self.assertEqual(
             format_spoken_message(["Hombros adelantados / encorvados"]),
@@ -1002,38 +1018,39 @@ class PostureCoreTests(unittest.TestCase):
         )
         self.assertEqual(format_spoken_message([]), "Revisa tu postura.")
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache = Path(tmpdir)
-            wav1 = synthesize_to_wav(
-                "Tienes los hombros adelantados, llévalos atrás.",
-                cache_dir=cache,
-            )
-            self.assertIsNotNone(wav1)
-            assert wav1 is not None
-            self.assertTrue(wav1.is_file())
-            self.assertGreater(wav1.stat().st_size, 10_000)
-            self.assertEqual(wav1.read_bytes()[:4], b"RIFF")
+        if resolve_piper_bin() is not None and VOICE_MODEL.is_file():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cache = Path(tmpdir)
+                wav1 = synthesize_to_wav(
+                    "Tienes los hombros adelantados, llévalos atrás.",
+                    cache_dir=cache,
+                )
+                self.assertIsNotNone(wav1)
+                assert wav1 is not None
+                self.assertTrue(wav1.is_file())
+                self.assertGreater(wav1.stat().st_size, 10_000)
+                self.assertEqual(wav1.read_bytes()[:4], b"RIFF")
 
-            mtime1 = wav1.stat().st_mtime_ns
-            wav2 = synthesize_to_wav(
-                "Tienes los hombros adelantados, llévalos atrás.",
-                cache_dir=cache,
-            )
-            self.assertEqual(wav1, wav2)
-            assert wav2 is not None
-            self.assertEqual(wav2.stat().st_mtime_ns, mtime1)
+                mtime1 = wav1.stat().st_mtime_ns
+                wav2 = synthesize_to_wav(
+                    "Tienes los hombros adelantados, llévalos atrás.",
+                    cache_dir=cache,
+                )
+                self.assertEqual(wav1, wav2)
+                assert wav2 is not None
+                self.assertEqual(wav2.stat().st_mtime_ns, mtime1)
 
-        # Modo one-shot (use_cache=False) no deja archivos residuales en la carpeta de caché
-        with tempfile.TemporaryDirectory() as tmpdir:
-            from unittest.mock import patch
-            from tts_engine import speak_blocking
+            # Modo one-shot (use_cache=False) no deja archivos residuales en la carpeta de caché
+            with tempfile.TemporaryDirectory() as tmpdir:
+                from unittest.mock import patch
+                from tts_engine import speak_blocking
 
-            cache = Path(tmpdir)
-            with patch("tts_engine.play_wav_blocking", return_value=True) as mock_play:
-                ok = speak_blocking("Resumen único de IA.", cache_dir=cache, use_cache=False)
-                self.assertTrue(ok)
-                self.assertTrue(mock_play.called)
-            self.assertEqual(list(cache.iterdir()), [])
+                cache = Path(tmpdir)
+                with patch("tts_engine.play_wav_blocking", return_value=True) as mock_play:
+                    ok = speak_blocking("Resumen único de IA.", cache_dir=cache, use_cache=False)
+                    self.assertTrue(ok)
+                    self.assertTrue(mock_play.called)
+                self.assertEqual(list(cache.iterdir()), [])
 
     def test_oblique_looking_up_extension_detected_and_hysteresis(self) -> None:
         from dataclasses import replace
@@ -1607,11 +1624,22 @@ class PostureCoreTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "configuracion.json"
-            # Archivo inexistente -> valores por defecto
+            # Archivo inexistente -> valores por defecto (perfil jornada)
             dflt = UserPreferences.load(path)
             self.assertTrue(dflt.voice)
             self.assertFalse(dflt.sound)
             self.assertEqual(dflt.sensitivity, "normal")
+            self.assertEqual(dflt.grace_seconds, 60.0)
+            self.assertEqual(dflt.cooldown_seconds, 180.0)
+            self.assertEqual(dflt.recovery_seconds, 6.0)
+            self.assertTrue(dflt.backoff_enabled)
+            self.assertEqual(dflt.cooldown_max_seconds, 600.0)
+            self.assertTrue(dflt.severity_weighted_grace)
+            self.assertTrue(dflt.soft_first_alert)
+            self.assertEqual(dflt.shoulder_margin_scale, 1.5)
+            self.assertTrue(dflt.combined_enabled)
+            self.assertEqual(dflt.combined_sum_threshold, 1.65)
+            self.assertEqual(dflt.break_minutes, 40.0)
 
             prefs = UserPreferences(
                 voice=False,
@@ -1621,10 +1649,29 @@ class PostureCoreTests(unittest.TestCase):
                 sensitivity="alta",
                 analysis_fps=3.0,
                 show_video=False,
+                grace_seconds=45.0,
+                cooldown_seconds=240.0,
+                recovery_seconds=8.0,
+                backoff_enabled=False,
+                cooldown_max_seconds=480.0,
+                severity_weighted_grace=False,
+                soft_first_alert=False,
+                shoulder_margin_scale=1.7,
+                combined_enabled=False,
+                combined_sum_threshold=1.8,
+                break_minutes=30.0,
             )
             prefs.save(path)
             loaded = UserPreferences.load(path)
             self.assertEqual(loaded, prefs)
+
+            # JSON legado sin campos nuevos -> completa con valores por defecto
+            path.write_text('{"voice": true, "sound": true, "sensitivity": "media-alta"}', encoding="utf-8")
+            legacy = UserPreferences.load(path)
+            self.assertTrue(legacy.sound)
+            self.assertEqual(legacy.sensitivity, "media-alta")
+            self.assertEqual(legacy.grace_seconds, 60.0)
+            self.assertEqual(legacy.cooldown_seconds, 180.0)
 
             # Archivo corrupto o valores inválidos -> fallback seguro
             path.write_text("{corrupto", encoding="utf-8")
@@ -1636,17 +1683,507 @@ class PostureCoreTests(unittest.TestCase):
                     "sensitivity": "inventada",
                     "analysis_fps": 99.0,
                     "show_video": 123,
+                    "grace_seconds": True,
+                    "cooldown_seconds": 300.0,
+                    "cooldown_max_seconds": 120.0,
+                    "shoulder_margin_scale": 9.9,
+                    "combined_sum_threshold": False,
+                    "break_minutes": -5.0,
                 }
             )
             self.assertTrue(bad.voice)
             self.assertEqual(bad.sensitivity, "normal")
             self.assertEqual(bad.analysis_fps, 15.0)
             self.assertTrue(bad.show_video)
+            self.assertEqual(bad.grace_seconds, 60.0)
+            self.assertEqual(bad.cooldown_seconds, 300.0)
+            self.assertEqual(bad.cooldown_max_seconds, 300.0)
+            self.assertEqual(bad.shoulder_margin_scale, 2.5)
+            self.assertEqual(bad.combined_sum_threshold, 1.65)
+            self.assertEqual(bad.break_minutes, 0.0)
 
         ns = parse_args(["--sensitivity=alta", "--no-voice"])
         self.assertIn("--sensitivity", ns._cli_flags)
         self.assertIn("--no-voice", ns._cli_flags)
         self.assertNotIn("--sound", ns._cli_flags)
+        self.assertEqual(ns.grace, 60.0)
+        self.assertEqual(ns.cooldown, 180.0)
+
+    def test_monitor_global_cooldown_and_exponential_backoff(self) -> None:
+        good = extract_metrics(make_frontal_landmarks(), 640, 480)
+        bad = extract_metrics(
+            make_frontal_landmarks(left_shoulder=(0.30, 0.56), right_shoulder=(0.70, 0.74)),
+            640,
+            480,
+        )
+        mon = PostureMonitorState(
+            grace_seconds=10.0,
+            recovery_seconds=6.0,
+            cooldown_seconds=180.0,
+            cooldown_max_seconds=600.0,
+            backoff_enabled=True,
+            severity_weighted_grace=False,
+            soft_first_alert=False,
+            ema_alpha=1.0,
+        )
+        # 1.er aviso tras 10 s de mala postura
+        mon.update(bad, 0.0)
+        u1 = mon.update(bad, 10.0)
+        self.assertTrue(u1.should_alert)
+        self.assertEqual(u1.alert_level, "completo")
+
+        # 2.º aviso del episodio exige 180 s (t = 190)
+        self.assertFalse(mon.update(bad, 189.0).should_alert)
+        u2 = mon.update(bad, 190.0)
+        self.assertTrue(u2.should_alert)
+
+        # 3.er aviso del episodio exige 360 s (180 * 2 -> t = 550)
+        self.assertFalse(mon.update(bad, 370.0).should_alert)
+        self.assertFalse(mon.update(bad, 549.0).should_alert)
+        u3 = mon.update(bad, 550.0)
+        self.assertTrue(u3.should_alert)
+
+        # 4.º aviso del episodio se recorta al tope de 600 s (t = 1150)
+        self.assertFalse(mon.update(bad, 1149.0).should_alert)
+        u4 = mon.update(bad, 1150.0)
+        self.assertTrue(u4.should_alert)
+
+        # Recuperación sostenida >= 6 s reinicia el episodio (backoff vuelve a base)
+        mon.update(good, 1155.0)
+        mon.update(good, 1162.0)
+        mon.update(bad, 1163.0)
+        # Todavía no pasaron 180 s globales desde 1150 -> bloqueado
+        u_early = mon.update(bad, 1175.0)
+        self.assertFalse(u_early.should_alert)
+        # Al llegar a 1150 + 180 = 1330 vuelve a avisar
+        self.assertTrue(mon.update(bad, 1330.0).should_alert)
+
+    def test_monitor_severity_weighted_grace_and_soft_first_alert(self) -> None:
+        base_lms = make_frontal_landmarks()
+        good = extract_metrics(base_lms, 640, 480)
+        assert good is not None
+        cal = CalibrationData(
+            mode=good.mode,
+            shoulder_tilt_deg=good.shoulder_tilt_deg,
+            head_tilt_deg=good.head_tilt_deg,
+            ear_height_ratio=good.ear_height_ratio,
+            nose_height_ratio=good.nose_height_ratio,
+            eye_shoulder_ratio=good.eye_shoulder_ratio,
+            head_shift_ratio=good.head_shift_ratio,
+            head_pitch_ratio=good.head_pitch_ratio,
+        )
+        # Desvío leve (~8.1° vs umbral 6.5° -> severity ~1.25)
+        mild_bad = extract_metrics(
+            make_frontal_landmarks(left_shoulder=(0.30, 0.56), right_shoulder=(0.70, 0.617)),
+            640,
+            480,
+        )
+        # Desvío marcado (~22° vs umbral 6.5° -> severity > 1.8)
+        severe_bad = extract_metrics(
+            make_frontal_landmarks(left_shoulder=(0.30, 0.50), right_shoulder=(0.70, 0.68)),
+            640,
+            480,
+        )
+        mon_mild = PostureMonitorState(
+            grace_seconds=60.0,
+            recovery_seconds=5.0,
+            cooldown_seconds=180.0,
+            calibration=cal,
+            severity_weighted_grace=True,
+            soft_first_alert=True,
+            ema_alpha=1.0,
+        )
+        mon_sev = PostureMonitorState(
+            grace_seconds=60.0,
+            recovery_seconds=5.0,
+            cooldown_seconds=180.0,
+            calibration=cal,
+            severity_weighted_grace=True,
+            soft_first_alert=True,
+            ema_alpha=1.0,
+        )
+        mon_mild.update(mild_bad, 0.0)
+        mon_sev.update(severe_bad, 0.0)
+        u_mild = mon_mild.update(mild_bad, 30.0)
+        u_sev = mon_sev.update(severe_bad, 30.0)
+        self.assertGreater(u_sev.bad_elapsed, u_mild.bad_elapsed)
+
+        # Primer aviso del episodio es "suave" y el segundo "completo"
+        u_first = mon_sev.update(severe_bad, 45.0)
+        self.assertTrue(u_first.should_alert)
+        self.assertEqual(u_first.alert_level, "suave")
+        u_second = mon_sev.update(severe_bad, 230.0)
+        self.assertTrue(u_second.should_alert)
+        self.assertEqual(u_second.alert_level, "completo")
+
+        # Tras recuperación sostenida >= 5 s el nuevo episodio vuelve a empezar en "suave"
+        mon_sev.update(good, 235.0)
+        mon_sev.update(good, 241.0)
+        mon_sev.update(severe_bad, 242.0)
+        u_new_ep = mon_sev.update(severe_bad, 420.0)
+        self.assertTrue(u_new_ep.should_alert)
+        self.assertEqual(u_new_ep.alert_level, "suave")
+
+    def test_configurable_shoulder_margin_and_combined_threshold(self) -> None:
+        base_lms = make_frontal_landmarks(
+            nose=(0.380, 0.469),
+            left_eye=(0.448, 0.407),
+            right_eye=(0.367, 0.407),
+            left_ear=(0.517, 0.445),
+            right_ear=(0.365, 0.435),
+            left_shoulder=(0.709, 0.892),
+            right_shoulder=(0.275, 0.876),
+        )
+        base_m = extract_metrics(base_lms, 476, 330)
+        assert base_m is not None
+        mon = PostureMonitorState()
+        mon.start_calibration(0.0, 1.0)
+        mon.add_calibration_sample(base_m)
+        cal = mon.finish_calibration()
+        assert cal is not None
+
+        # Subida leve (~8.6%): dispara con margen 1.0×, se ignora con 1.5× (umbral 11.25%)
+        mild_shrug = extract_metrics(
+            make_frontal_landmarks(
+                nose=(0.380, 0.469),
+                left_eye=(0.448, 0.407),
+                right_eye=(0.367, 0.407),
+                left_ear=(0.517, 0.445),
+                right_ear=(0.365, 0.435),
+                left_shoulder=(0.709, 0.854),
+                right_shoulder=(0.275, 0.838),
+            ),
+            476,
+            330,
+        )
+        assert mild_shrug is not None
+        ev_strict = evaluate_posture(mild_shrug, cal, "normal", shoulder_margin_scale=1.0)
+        ev_relaxed = evaluate_posture(mild_shrug, cal, "normal", shoulder_margin_scale=1.5)
+        self.assertIn("Hombros tensos / subidos", ev_strict.issues)
+        self.assertNotIn("Hombros tensos / subidos", ev_relaxed.issues)
+
+        # Subida clara (~18%): sigue detectándose incluso con 1.5×
+        big_shrug = extract_metrics(
+            make_frontal_landmarks(
+                nose=(0.380, 0.469),
+                left_eye=(0.448, 0.407),
+                right_eye=(0.367, 0.407),
+                left_ear=(0.517, 0.445),
+                right_ear=(0.365, 0.435),
+                left_shoulder=(0.709, 0.812),
+                right_shoulder=(0.275, 0.796),
+            ),
+            476,
+            330,
+        )
+        assert big_shrug is not None
+        self.assertIn(
+            "Hombros tensos / subidos",
+            evaluate_posture(big_shrug, cal, "normal", shoulder_margin_scale=1.5).issues,
+        )
+
+        # Evaluación combinada configurable
+        w, h = 640, 480
+        cbase = dict(
+            nose=(218.0 / w, 190.0 / h),
+            left_eye=(264.0 / w, 166.0 / h),
+            right_eye=(224.0 / w, 165.0 / h),
+            left_ear=(312.0 / w, 181.0 / h),
+            right_ear=(244.0 / w, 178.0 / h),
+            left_shoulder=(445.0 / w, 382.0 / h),
+            right_shoulder=(188.0 / w, 355.0 / h),
+        )
+        m0 = extract_metrics(make_frontal_landmarks(**cbase), w, h)
+        assert m0 is not None
+        mon2 = PostureMonitorState()
+        mon2.start_calibration(0.0, 1.0)
+        mon2.add_calibration_sample(m0)
+        cal2 = mon2.finish_calibration()
+        assert cal2 is not None
+        d = dict(cbase)
+        d["right_shoulder"] = (d["right_shoulder"][0], d["right_shoulder"][1] + 21.5 / h)
+        d["left_eye"] = (d["left_eye"][0], d["left_eye"][1] - 2.2 / h)
+        d["right_eye"] = (d["right_eye"][0], d["right_eye"][1] + 2.2 / h)
+        d["left_ear"] = (d["left_ear"][0], d["left_ear"][1] - 3.5 / h)
+        d["right_ear"] = (d["right_ear"][0], d["right_ear"][1] + 3.5 / h)
+        armrest = extract_metrics(make_frontal_landmarks(**d), w, h)
+        assert armrest is not None
+        self.assertFalse(evaluate_posture(armrest, cal2, "media-alta", combined_enabled=True, combined_sum_threshold=1.48).is_good)
+        self.assertTrue(evaluate_posture(armrest, cal2, "media-alta", combined_enabled=False).is_good)
+        self.assertTrue(evaluate_posture(armrest, cal2, "media-alta", combined_enabled=True, combined_sum_threshold=1.80).is_good)
+
+    def test_alert_profiles_and_apply_preferences(self) -> None:
+        from posture_core import ALERT_PROFILES, UserPreferences
+
+        for name in ("frecuente", "jornada", "relajado"):
+            self.assertIn(name, ALERT_PROFILES)
+            prof = ALERT_PROFILES[name]
+            self.assertIn("grace_seconds", prof)
+            self.assertIn("cooldown_seconds", prof)
+            self.assertIn("shoulder_margin_scale", prof)
+
+        mon = PostureMonitorState()
+        prefs = UserPreferences(
+            sensitivity="alta",
+            grace_seconds=90.0,
+            cooldown_seconds=300.0,
+            recovery_seconds=8.0,
+            backoff_enabled=True,
+            cooldown_max_seconds=900.0,
+            severity_weighted_grace=True,
+            soft_first_alert=True,
+            shoulder_margin_scale=1.8,
+            combined_enabled=False,
+            combined_sum_threshold=1.80,
+            break_enabled=True,
+            break_minutes=50.0,
+        )
+        mon.apply_preferences(prefs)
+        self.assertEqual(mon.sensitivity, "alta")
+        self.assertEqual(mon.grace_seconds, 90.0)
+        self.assertEqual(mon.cooldown_seconds, 300.0)
+        self.assertEqual(mon.recovery_seconds, 8.0)
+        self.assertEqual(mon.cooldown_max_seconds, 900.0)
+        self.assertEqual(mon.shoulder_margin_scale, 1.8)
+        self.assertFalse(mon.combined_enabled)
+        self.assertEqual(mon.combined_sum_threshold, 1.80)
+        self.assertEqual(mon.break_interval_seconds, 3000.0)
+
+    def test_yaw_turn_and_mode_change_suppresses_perspective_false_positives(self) -> None:
+        from dataclasses import replace
+
+        # Calibración realista en modo oblicuo (yaw_asymmetry ~ -0.97)
+        w, h = 640, 480
+        base = dict(
+            nose=(233.0 / w, 168.7 / h),
+            left_eye=(280.0 / w, 145.0 / h),
+            right_eye=(241.0 / w, 144.5 / h),
+            left_ear=(323.5 / w, 157.0 / h),
+            right_ear=(248.8 / w, 157.0 / h),
+            left_shoulder=(430.5 / w, 349.3 / h),
+            right_shoulder=(209.5 / w, 332.3 / h),
+        )
+        m_cal = extract_metrics(make_frontal_landmarks(**base), w, h)
+        assert m_cal is not None
+        mon = PostureMonitorState()
+        mon.start_calibration(0.0, 1.0)
+        mon.add_calibration_sample(m_cal)
+        cal = mon.finish_calibration()
+        assert cal is not None
+        self.assertEqual(cal.mode, "oblicua")
+
+        # 1) Giro hacia vista frontal (cambio de modo oblicua -> frontal) con postura erguida
+        turned_frontal = extract_metrics(
+            make_frontal_landmarks(
+                nose=(0.50, 0.36),
+                left_eye=(0.46, 0.31),
+                right_eye=(0.54, 0.31),
+                left_ear=(0.42, 0.33),
+                right_ear=(0.58, 0.33),
+                left_shoulder=(0.30, 0.72),
+                right_shoulder=(0.70, 0.70),
+            ),
+            w,
+            h,
+        )
+        assert turned_frontal is not None
+        self.assertEqual(turned_frontal.mode, "frontal")
+        ev_turn = evaluate_posture(turned_frontal, cal, "normal")
+        for fp in (
+            "Cabeza adelantada (cervical)",
+            "Cuello flexionado / mirando abajo",
+            "Cuello extendido / mirando arriba",
+            "Cabeza inclinada lateralmente",
+            "Hombros tensos / subidos",
+            "Cuello caído o hombros encogidos",
+        ):
+            self.assertNotIn(fp, ev_turn.issues, f"Falso positivo al girar: {ev_turn.issues}")
+
+        # 2) Giro horizontal dentro de modo oblicua con leve cambio en ancho de hombros
+        turned_yaw = replace(
+            m_cal,
+            yaw_asymmetry=cal.yaw_asymmetry + 0.50,
+            head_tilt_deg=cal.head_tilt_deg + 14.0,
+            head_pitch_deg=cal.head_pitch_deg - 15.0,
+            neck_angle_deg=cal.neck_angle_deg - 12.0,
+            shoulder_width_norm=cal.shoulder_width_norm * 1.15,
+            ear_height_ratio=cal.ear_height_ratio * 0.75,
+        )
+        ev_yaw = evaluate_posture(turned_yaw, cal, "normal")
+        self.assertTrue(ev_yaw.is_good, ev_yaw.issues)
+
+        # 3) Escurrirse en la silla o desnivelar mucho los hombros SÍ se detecta aunque esté girado
+        slouched_turned = replace(
+            turned_yaw,
+            ear_y_norm=cal.ear_y_norm + 0.16,
+            shoulder_y_norm=cal.shoulder_y_norm + 0.16,
+        )
+        self.assertIn(
+            "Espalda escurrida en la silla",
+            evaluate_posture(slouched_turned, cal, "normal").issues,
+        )
+        tilted_sh_turned = replace(
+            turned_yaw,
+            shoulder_tilt_deg=cal.shoulder_tilt_deg + 10.0,
+        )
+        self.assertIn(
+            "Hombros desnivelados",
+            evaluate_posture(tilted_sh_turned, cal, "normal").issues,
+        )
+
+    def test_dual_monitor_calibration_switching_and_hysteresis(self) -> None:
+        from dataclasses import replace
+
+        # Monitor 1: vista oblicua (yaw ~ -0.9)
+        m1_lms = make_frontal_landmarks(
+            nose=(0.380, 0.469),
+            left_eye=(0.448, 0.407),
+            right_eye=(0.367, 0.407),
+            left_ear=(0.517, 0.445),
+            right_ear=(0.365, 0.435),
+            left_shoulder=(0.709, 0.892),
+            right_shoulder=(0.275, 0.876),
+        )
+        m1 = extract_metrics(m1_lms, 476, 330)
+        assert m1 is not None
+
+        # Monitor 2: vista frontal (yaw ~ 0.0)
+        m2_lms = make_frontal_landmarks()
+        m2 = extract_metrics(m2_lms, 476, 330)
+        assert m2 is not None
+        self.assertEqual(m1.mode, "oblicua")
+        self.assertEqual(m2.mode, "frontal")
+
+        mon = PostureMonitorState(ema_alpha=1.0)
+        mon.start_calibration(0.0, 1.0, slot=1)
+        mon.add_calibration_sample(m1)
+        cal1 = mon.finish_calibration()
+        assert cal1 is not None
+        self.assertEqual(mon.active_monitor, 1)
+
+        mon.start_calibration(2.0, 1.0, slot=2)
+        mon.add_calibration_sample(m2)
+        cal2 = mon.finish_calibration()
+        assert cal2 is not None
+        self.assertEqual(mon.active_monitor, 2)
+        self.assertIs(mon.calibration, cal1)
+        self.assertIs(mon.secondary_calibration, cal2)
+
+        # Al mirar al monitor 1, cambia automáticamente a active_monitor=1 sin falsos positivos
+        u1 = mon.update(m1, 5.0)
+        self.assertEqual(u1.active_monitor, 1)
+        self.assertEqual(u1.status, "ok")
+
+        # Al mirar al monitor 2, cambia automáticamente a active_monitor=2 sin falsos positivos
+        u2 = mon.update(m2, 6.0)
+        self.assertEqual(u2.active_monitor, 2)
+        self.assertEqual(u2.status, "ok")
+
+        # Histéresis cerca del punto medio: no oscila con una diferencia pequeña
+        mid_yaw = 0.5 * (cal1.yaw_asymmetry + cal2.yaw_asymmetry)
+        slightly_closer_to_m1 = replace(m2, yaw_asymmetry=mid_yaw - 0.02)
+        u_hyst = mon.update(slightly_closer_to_m1, 7.0)
+        self.assertEqual(u_hyst.active_monitor, 2)
+
+        # Mala postura real en monitor 2 (cabeza muy inclinada lateralmente respecto a M2) sí se detecta
+        bad_m2 = extract_metrics(
+            make_frontal_landmarks(left_eye=(0.45, 0.25), right_eye=(0.55, 0.36)),
+            476,
+            330,
+        )
+        assert bad_m2 is not None
+        u_bad = mon.update(bad_m2, 8.0)
+        self.assertEqual(u_bad.active_monitor, 2)
+        self.assertEqual(u_bad.status, "advertencia")
+        self.assertIn("Cabeza inclinada lateralmente", u_bad.evaluation.issues)
+
+        # Borrar monitor 2 devuelve el estado al monitor principal
+        mon.clear_secondary_calibration()
+        self.assertIsNone(mon.secondary_calibration)
+        self.assertEqual(mon.active_monitor, 1)
+        self.assertEqual(mon.update(m1, 10.0).active_monitor, 1)
+
+    def test_cross_platform_windows_audio_notify_camera_and_unicode_io(self) -> None:
+        import sys
+        import types
+        from unittest.mock import MagicMock, patch
+
+        from captures import read_image_bgr, write_jpeg
+        import postura
+        import tts_engine
+
+        # 1) E/S JPEG segura con rutas Unicode (tildes/ñ)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_path = Path(tmpdir) / "señal_árbol.jpg"
+            src = np.full((24, 32, 3), 120, dtype=np.uint8)
+            self.assertTrue(write_jpeg(img_path, src, quality=90))
+            loaded = read_image_bgr(img_path)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded.shape, src.shape)
+
+            # 2) Audio/timbre nativo con winsound en Windows (WAV + fallback MessageBeep)
+            wav_file = Path(tmpdir) / "aviso.wav"
+            wav_file.write_bytes(b"RIFFfake")
+            fake_winsound = types.SimpleNamespace(
+                SND_FILENAME=1,
+                MB_ICONASTERISK=2,
+                PlaySound=MagicMock(),
+                MessageBeep=MagicMock(),
+            )
+            with patch.object(sys, "platform", "win32"), patch.dict(
+                sys.modules, {"winsound": fake_winsound}
+            ):
+                self.assertTrue(tts_engine.play_wav_blocking(wav_file))
+                fake_winsound.PlaySound.assert_called_once_with(str(wav_file), 1)
+                self.assertTrue(tts_engine.play_chime_blocking(None))
+                fake_winsound.MessageBeep.assert_called_once_with(2)
+
+                # 3) Fallback voz SAPI en PowerShell con variable de entorno y CREATE_NO_WINDOW
+                fake_proc = types.SimpleNamespace(returncode=0)
+                with patch("tts_engine.resolve_piper_bin", return_value=None), patch(
+                    "tts_engine.shutil.which", return_value="C:\\Windows\\powershell.exe"
+                ), patch("tts_engine.subprocess.run", return_value=fake_proc) as mock_run:
+                    self.assertTrue(tts_engine.speak_blocking("Revisa tu postura."))
+                    self.assertTrue(mock_run.called)
+                    call_env = mock_run.call_args.kwargs.get("env", {})
+                    self.assertEqual(call_env.get("POSTURA_TTS_TEXT"), "Revisa tu postura.")
+
+                # 4) Notificación Toast en Windows + audio incluso sin sound_file
+                with patch(
+                    "postura.find_windows_powershell", return_value="C:\\Windows\\powershell.exe"
+                ), patch("postura.subprocess.Popen") as mock_popen, patch(
+                    "postura.find_system_chime", return_value=None
+                ), patch("postura.play_alert_audio_async") as mock_audio:
+                    postura.send_alert(
+                        ["Hombros tensos / subidos"],
+                        use_notify=True,
+                        use_sound=True,
+                        use_voice=False,
+                    )
+                    self.assertTrue(mock_popen.called)
+                    popen_cmd = mock_popen.call_args.args[0]
+                    self.assertIn("Windows.Data.Xml.Dom.XmlDocument", popen_cmd[-1])
+                    self.assertIn("Start-Sleep -Seconds 6", popen_cmd[-1])
+                    popen_env = mock_popen.call_args.kwargs.get("env", {})
+                    self.assertEqual(popen_env.get("POSTURA_NOTIFY_TITLE"), "Revisa tu postura")
+                    self.assertIn("Hombros tensos / subidos", popen_env.get("POSTURA_NOTIFY_BODY", ""))
+                    mock_audio.assert_called_once()
+
+                # 5) Detección secuencial de webcam con CAP_DSHOW primero cuando no existe /sys/class/video4linux
+                fake_cap = object()
+                with patch("postura.list_video_devices", return_value=[]), patch(
+                    "postura._open_camera_index", side_effect=[None, fake_cap]
+                ) as mock_open:
+                    cap, idx, name = postura.open_camera(None)
+                    self.assertIs(cap, fake_cap)
+                    self.assertEqual(idx, 1)
+                    self.assertEqual(name, "Cámara 1")
+                    self.assertEqual(mock_open.call_count, 2)
+                    self.assertEqual(
+                        mock_open.call_args_list[0].kwargs.get("backends"),
+                        [postura.cv2.CAP_DSHOW],
+                    )
 
 
 if __name__ == "__main__":

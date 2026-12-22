@@ -22,12 +22,54 @@ MIN_SHOULDER_WIDTH_PX = 20.0
 MIN_FRONTAL_SHOULDER_DX_FRAC = 0.08
 MIN_HEAD_TILT_SPAN_PX = 12.0
 OBLIQUE_YAW_THRESHOLD = 0.18
+YAW_TURN_TOLERANCE = 0.35
+MONITOR_SWITCH_HYSTERESIS = 0.12
 TWO_SHOULDER_MODES = ("frontal", "oblicua")
 
 # Valores ergonómicos por defecto cuando no hay calibración guardada (modo frontal/oblicua)
 DEFAULT_MIN_EAR_HEIGHT_RATIO = 0.30
 DEFAULT_MIN_NOSE_HEIGHT_RATIO = 0.32
 HYSTERESIS_EXIT_FACTOR = 0.85
+
+# Perfiles rápidos de ritmo de avisos configurables por el usuario
+ALERT_PROFILES: dict[str, dict[str, object]] = {
+    "frecuente": {
+        "grace_seconds": 30.0,
+        "cooldown_seconds": 60.0,
+        "recovery_seconds": 2.0,
+        "backoff_enabled": False,
+        "cooldown_max_seconds": 60.0,
+        "severity_weighted_grace": False,
+        "soft_first_alert": False,
+        "shoulder_margin_scale": 1.0,
+        "combined_enabled": True,
+        "combined_sum_threshold": 1.48,
+    },
+    "jornada": {
+        "grace_seconds": 60.0,
+        "cooldown_seconds": 180.0,
+        "recovery_seconds": 6.0,
+        "backoff_enabled": True,
+        "cooldown_max_seconds": 600.0,
+        "severity_weighted_grace": True,
+        "soft_first_alert": True,
+        "shoulder_margin_scale": 1.5,
+        "combined_enabled": True,
+        "combined_sum_threshold": 1.65,
+    },
+    "relajado": {
+        "grace_seconds": 90.0,
+        "cooldown_seconds": 300.0,
+        "recovery_seconds": 8.0,
+        "backoff_enabled": True,
+        "cooldown_max_seconds": 900.0,
+        "severity_weighted_grace": True,
+        "soft_first_alert": True,
+        "shoulder_margin_scale": 1.8,
+        "combined_enabled": True,
+        "combined_sum_threshold": 1.80,
+    },
+}
 
 
 class OneEuroFilter:
@@ -412,6 +454,17 @@ class UserPreferences:
     sensitivity: str = "normal"
     analysis_fps: float = 2.0
     show_video: bool = True
+    grace_seconds: float = 60.0
+    cooldown_seconds: float = 180.0
+    recovery_seconds: float = 6.0
+    backoff_enabled: bool = True
+    cooldown_max_seconds: float = 600.0
+    severity_weighted_grace: bool = True
+    soft_first_alert: bool = True
+    shoulder_margin_scale: float = 1.5
+    combined_enabled: bool = True
+    combined_sum_threshold: float = 1.65
+    break_minutes: float = 40.0
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -420,17 +473,25 @@ class UserPreferences:
     def from_dict(cls, data: dict) -> "UserPreferences":
         raw_sens = str(data.get("sensitivity", "normal"))
         sens = raw_sens if raw_sens in PRESETS else "normal"
-        try:
-            fps = float(data.get("analysis_fps", 2.0))
-        except (TypeError, ValueError):
-            fps = 2.0
-        if not math.isfinite(fps):
-            fps = 2.0
-        fps = min(15.0, max(0.5, fps))
+
+        def _float(key: str, default: float, lo: float, hi: float) -> float:
+            val = data.get(key, default)
+            if isinstance(val, bool):
+                return default
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                return default
+            if not math.isfinite(num):
+                return default
+            return min(hi, max(lo, num))
 
         def _bool(key: str, default: bool) -> bool:
             val = data.get(key, default)
             return val if isinstance(val, bool) else default
+
+        cooldown = _float("cooldown_seconds", 180.0, 15.0, 3600.0)
+        cooldown_max = max(cooldown, _float("cooldown_max_seconds", 600.0, cooldown, 7200.0))
 
         return cls(
             voice=_bool("voice", True),
@@ -438,8 +499,19 @@ class UserPreferences:
             ai_on_cal=_bool("ai_on_cal", True),
             break_enabled=_bool("break_enabled", True),
             sensitivity=sens,
-            analysis_fps=fps,
+            analysis_fps=_float("analysis_fps", 2.0, 0.5, 15.0),
             show_video=_bool("show_video", True),
+            grace_seconds=_float("grace_seconds", 60.0, 5.0, 600.0),
+            cooldown_seconds=cooldown,
+            recovery_seconds=_float("recovery_seconds", 6.0, 0.5, 60.0),
+            backoff_enabled=_bool("backoff_enabled", True),
+            cooldown_max_seconds=cooldown_max,
+            severity_weighted_grace=_bool("severity_weighted_grace", True),
+            soft_first_alert=_bool("soft_first_alert", True),
+            shoulder_margin_scale=_float("shoulder_margin_scale", 1.5, 1.0, 2.5),
+            combined_enabled=_bool("combined_enabled", True),
+            combined_sum_threshold=_float("combined_sum_threshold", 1.65, 1.40, 2.20),
+            break_minutes=_float("break_minutes", 40.0, 0.0, 180.0),
         )
 
     def save(self, path: str | Path) -> None:
@@ -526,6 +598,9 @@ class MonitorUpdate:
     grace_remaining: float = 0.0
     should_break_remind: bool = False
     seated_seconds: float = 0.0
+    alert_level: str = "none"  # "none", "suave", "completo"
+    cooldown_remaining: float = 0.0
+    active_monitor: int = 1
 
 
 def _vis(lm: object) -> float:
@@ -796,6 +871,7 @@ def _apply_combined_issues(
     issues: list[str],
     factor_ratios: list[tuple[str, float]],
     active: set[str],
+    sum_threshold: float = 1.48,
 ) -> None:
     """Detecta mala postura multipunto cuando >=2 factores ortogonales se acumulan."""
     if issues:
@@ -809,7 +885,7 @@ def _apply_combined_issues(
     if len(eligible) < 2:
         return
     eligible.sort(key=lambda item: item[1], reverse=True)
-    if eligible[0][1] + eligible[1][1] >= 1.48 * s_combo:
+    if eligible[0][1] + eligible[1][1] >= sum_threshold * s_combo:
         issues.append(eligible[0][0])
         issues.append(eligible[1][0])
 
@@ -821,6 +897,7 @@ def _check_raised_shoulders(
     scale: float = 1.0,
     neutral_anchor: Optional[tuple[float, float, float, float]] = None,
     allow_slump: bool = True,
+    shoulder_margin_scale: float = 1.0,
 ) -> tuple[bool, bool]:
     """Distingue hombros subidos/tensados de espalda hundida usando escala rígida de cráneo.
 
@@ -876,16 +953,18 @@ def _check_raised_shoulders(
         not_looking_up = -pitch_delta <= thr.head_pitch_up_delta * 0.7
     level_head = not_looking_down and not_looking_up
 
+    eff_scale = scale * max(1.0, float(shoulder_margin_scale))
+
     # Un hombro elevado asimétricamente (ej. hombro del ratón)
     one_raised = (
-        max(left_drop_pct, right_drop_pct) > thr.single_shrug_drop_pct * scale
+        max(left_drop_pct, right_drop_pct) > thr.single_shrug_drop_pct * eff_scale
         and tilt_delta > 2.8 * scale
         and level_head
     )
     if one_raised:
         return True, False
 
-    if not (ear_drop_pct > thr.shrug_neck_drop_pct * scale and level_head):
+    if not (ear_drop_pct > thr.shrug_neck_drop_pct * eff_scale and level_head):
         return False, False
 
     # Separar subida de hombros vs hundimiento dorsal usando ancla neutra (o calibración)
@@ -912,6 +991,9 @@ def evaluate_posture(
     sensitivity: str = "normal",
     active_issues: Optional[Sequence[str]] = None,
     neutral_anchor: Optional[tuple[float, float, float, float]] = None,
+    shoulder_margin_scale: float = 1.0,
+    combined_enabled: bool = True,
+    combined_sum_threshold: float = 1.48,
 ) -> PostureEvaluation:
     """Evalúa las métricas posturales (con histéresis opcional) y devuelve avisos en español."""
     thr = PRESETS.get(sensitivity, PRESETS["normal"])
@@ -926,6 +1008,22 @@ def evaluate_posture(
 
         if use_cal and calibration is not None and calibration.mode == "oblicua":
             sign = calibration.facing_sign if calibration.facing_sign != 0 else metrics.facing_sign or 1
+            has_yaw_ref = calibration.yaw_asymmetry != 0.0
+            yaw_delta = (
+                abs(metrics.yaw_asymmetry - calibration.yaw_asymmetry)
+                if has_yaw_ref
+                else 0.0
+            )
+            yaw_turned = (yaw_delta >= YAW_TURN_TOLERANCE) or (
+                metrics.mode != calibration.mode
+            )
+            sh_width_change = (
+                abs(metrics.shoulder_width_norm - calibration.shoulder_width_norm)
+                / max(0.05, calibration.shoulder_width_norm)
+                if calibration.shoulder_width_norm > 0 and metrics.shoulder_width_norm > 0
+                else 0.0
+            )
+            torso_turned = yaw_turned and sh_width_change > 0.08
             forward_angle = metrics.neck_angle_deg * sign
             forward_angle_delta = (metrics.neck_angle_deg - calibration.neck_angle_deg) * sign
             # Usamos desplazamiento del eje cervical (inmune al giro horizontal de nariz/yaw);
@@ -950,42 +1048,51 @@ def evaluate_posture(
 
             combo_factors: list[tuple[str, float]] = []
 
-            s_fwd = hscale("Cabeza adelantada (cervical)")
-            if (
-                forward_angle_delta > thr.neck_forward_deg * s_fwd
-                or cervical_fwd_delta > thr.nose_forward_delta * s_fwd
-            ):
-                issues.append("Cabeza adelantada (cervical)")
-            r_fwd = max(
-                forward_angle_delta / thr.neck_forward_deg,
-                cervical_fwd_delta / thr.nose_forward_delta,
-            )
-            if r_fwd > 0:
-                combo_factors.append(("Cabeza adelantada (cervical)", r_fwd))
+            if not yaw_turned:
+                s_fwd = hscale("Cabeza adelantada (cervical)")
+                if (
+                    forward_angle_delta > thr.neck_forward_deg * s_fwd
+                    or cervical_fwd_delta > thr.nose_forward_delta * s_fwd
+                ):
+                    issues.append("Cabeza adelantada (cervical)")
+                r_fwd = max(
+                    forward_angle_delta / thr.neck_forward_deg,
+                    cervical_fwd_delta / thr.nose_forward_delta,
+                )
+                if r_fwd > 0:
+                    combo_factors.append(("Cabeza adelantada (cervical)", r_fwd))
 
             s_pitch = hscale("Cuello flexionado / mirando abajo")
-            if calibration.head_pitch_deg is not None:
+            if (
+                calibration.head_pitch_deg is not None
+                and metrics.mode == "oblicua"
+                and not yaw_turned
+            ):
                 down_delta_deg = metrics.head_pitch_deg - calibration.head_pitch_deg
                 looking_down = down_delta_deg > thr.head_pitch_down_deg * s_pitch
                 r_down = down_delta_deg / thr.head_pitch_down_deg
             else:
                 down_delta_r = metrics.head_pitch_ratio - calibration.head_pitch_ratio
-                looking_down = down_delta_r > thr.head_pitch_delta * s_pitch
-                r_down = down_delta_r / thr.head_pitch_delta
+                eff_down_thr = thr.head_pitch_delta * (1.25 if yaw_turned else 1.0)
+                looking_down = down_delta_r > eff_down_thr * s_pitch
+                r_down = down_delta_r / eff_down_thr
             if looking_down:
                 issues.append("Cuello flexionado / mirando abajo")
 
-            s_pitch_up = hscale("Cuello extendido / mirando arriba")
-            if calibration.head_pitch_deg is not None:
-                up_delta_deg = calibration.head_pitch_deg - metrics.head_pitch_deg
-                looking_up = up_delta_deg > thr.head_pitch_up_deg * s_pitch_up
-                r_up = up_delta_deg / thr.head_pitch_up_deg
+            if not yaw_turned:
+                s_pitch_up = hscale("Cuello extendido / mirando arriba")
+                if calibration.head_pitch_deg is not None:
+                    up_delta_deg = calibration.head_pitch_deg - metrics.head_pitch_deg
+                    looking_up = up_delta_deg > thr.head_pitch_up_deg * s_pitch_up
+                    r_up = up_delta_deg / thr.head_pitch_up_deg
+                else:
+                    up_delta_r = calibration.head_pitch_ratio - metrics.head_pitch_ratio
+                    looking_up = up_delta_r > thr.head_pitch_up_delta * s_pitch_up
+                    r_up = up_delta_r / thr.head_pitch_up_delta
+                if looking_up:
+                    issues.append("Cuello extendido / mirando arriba")
             else:
-                up_delta_r = calibration.head_pitch_ratio - metrics.head_pitch_ratio
-                looking_up = up_delta_r > thr.head_pitch_up_delta * s_pitch_up
-                r_up = up_delta_r / thr.head_pitch_up_delta
-            if looking_up:
-                issues.append("Cuello extendido / mirando arriba")
+                r_up = 0.0
 
             if r_down >= r_up and r_down > 0:
                 combo_factors.append(("Cuello flexionado / mirando abajo", r_down))
@@ -1003,44 +1110,50 @@ def evaluate_posture(
                     scale=hscale("Hombros tensos / subidos"),
                     neutral_anchor=neutral_anchor,
                     allow_slump=forward_angle_delta >= -3.0,
+                    shoulder_margin_scale=shoulder_margin_scale,
                 )
-                if has_sh_rel_cal
+                if has_sh_rel_cal and not yaw_turned
                 else (False, False)
             )
             if tensed_shoulders:
                 issues.append("Hombros tensos / subidos")
 
-            s_drop = hscale("Cuello caído o hombros encogidos")
-            ear_floor = calibration.ear_height_ratio * (1.0 - thr.neck_drop_pct * s_drop)
-            nose_floor = calibration.nose_height_ratio * (1.0 - thr.neck_drop_pct * s_drop)
-            nose_dropped = (
-                calibration.nose_height_ratio > 0 and metrics.nose_height_ratio < nose_floor
-            )
-            ear_dropped = (
-                calibration.ear_height_ratio > 0 and metrics.ear_height_ratio < ear_floor
-            )
-            if (not tensed_shoulders and (ear_dropped or nose_dropped)) or thoracic_slump:
-                issues.append("Cuello caído o hombros encogidos")
-
-            if forward_angle_delta >= -3.0 and calibration.ear_height_ratio > 0:
-                ear_drop_r = (
-                    (calibration.ear_height_ratio - metrics.ear_height_ratio)
-                    / max(0.10, calibration.ear_height_ratio)
-                ) / thr.neck_drop_pct
-                nose_drop_r = (
-                    (
-                        (calibration.nose_height_ratio - metrics.nose_height_ratio)
-                        / max(0.10, calibration.nose_height_ratio)
-                    )
-                    / thr.neck_drop_pct
-                    if calibration.nose_height_ratio > 0
-                    else 0.0
+            if not torso_turned:
+                s_drop = hscale("Cuello caído o hombros encogidos")
+                ear_floor = calibration.ear_height_ratio * (1.0 - thr.neck_drop_pct * s_drop)
+                nose_floor = calibration.nose_height_ratio * (1.0 - thr.neck_drop_pct * s_drop)
+                nose_dropped = (
+                    calibration.nose_height_ratio > 0 and metrics.nose_height_ratio < nose_floor
                 )
-                r_vert = max(ear_drop_r, nose_drop_r)
-                if r_vert > 0:
-                    combo_factors.append(("Cuello caído o hombros encogidos", r_vert))
+                ear_dropped = (
+                    calibration.ear_height_ratio > 0 and metrics.ear_height_ratio < ear_floor
+                )
+                if (not tensed_shoulders and (ear_dropped or nose_dropped)) or thoracic_slump:
+                    issues.append("Cuello caído o hombros encogidos")
 
-            if has_sh_rel_cal and abs(metrics.yaw_asymmetry - calibration.yaw_asymmetry) < 0.35:
+                if forward_angle_delta >= -3.0 and calibration.ear_height_ratio > 0:
+                    ear_drop_r = (
+                        (calibration.ear_height_ratio - metrics.ear_height_ratio)
+                        / max(0.10, calibration.ear_height_ratio)
+                    ) / thr.neck_drop_pct
+                    nose_drop_r = (
+                        (
+                            (calibration.nose_height_ratio - metrics.nose_height_ratio)
+                            / max(0.10, calibration.nose_height_ratio)
+                        )
+                        / thr.neck_drop_pct
+                        if calibration.nose_height_ratio > 0
+                        else 0.0
+                    )
+                    r_vert = max(ear_drop_r, nose_drop_r)
+                    if r_vert > 0:
+                        combo_factors.append(("Cuello caído o hombros encogidos", r_vert))
+
+            if (
+                has_sh_rel_cal
+                and not yaw_turned
+                and abs(metrics.yaw_asymmetry - calibration.yaw_asymmetry) < 0.35
+            ):
                 use_rigid_fwd = (
                     calibration.neck_h_head > 0
                     and metrics.neck_h_head > 0
@@ -1110,6 +1223,7 @@ def evaluate_posture(
                 (metrics.head_scale_norm - ref_head_scale) / ref_head_scale
                 if ref_head_scale > 0
                 and metrics.head_scale_norm > 0
+                and not yaw_turned
                 and abs(metrics.yaw_asymmetry - calibration.yaw_asymmetry) < 0.24
                 else 0.0
             )
@@ -1136,21 +1250,22 @@ def evaluate_posture(
             if slouch_drop > 0:
                 combo_factors.append(("Espalda escurrida en la silla", slouch_drop / thr.chair_slouch_drop))
 
-            pitch_deg_mag = (
-                abs(metrics.head_pitch_deg - calibration.head_pitch_deg)
-                if calibration.head_pitch_deg is not None
-                else abs(metrics.head_pitch_ratio - calibration.head_pitch_ratio) * 160.0
-            )
-            persp_margin = pitch_deg_mag * 0.28 if abs(metrics.yaw_asymmetry) > 0.35 else 0.0
-            eff_head_tilt_thr = thr.head_tilt_deg + persp_margin
-            head_tilt_delta = abs(metrics.head_tilt_deg - calibration.head_tilt_deg)
-            s_htilt = hscale("Cabeza inclinada lateralmente")
-            if head_tilt_delta > eff_head_tilt_thr * s_htilt:
-                issues.append("Cabeza inclinada lateralmente")
-            if head_tilt_delta > 0:
-                combo_factors.append(
-                    ("Cabeza inclinada lateralmente", head_tilt_delta / eff_head_tilt_thr)
+            if not yaw_turned:
+                pitch_deg_mag = (
+                    abs(metrics.head_pitch_deg - calibration.head_pitch_deg)
+                    if calibration.head_pitch_deg is not None
+                    else abs(metrics.head_pitch_ratio - calibration.head_pitch_ratio) * 160.0
                 )
+                persp_margin = pitch_deg_mag * 0.28 if abs(metrics.yaw_asymmetry) > 0.35 else 0.0
+                eff_head_tilt_thr = thr.head_tilt_deg + persp_margin
+                head_tilt_delta = abs(metrics.head_tilt_deg - calibration.head_tilt_deg)
+                s_htilt = hscale("Cabeza inclinada lateralmente")
+                if head_tilt_delta > eff_head_tilt_thr * s_htilt:
+                    issues.append("Cabeza inclinada lateralmente")
+                if head_tilt_delta > 0:
+                    combo_factors.append(
+                        ("Cabeza inclinada lateralmente", head_tilt_delta / eff_head_tilt_thr)
+                    )
 
             sh_tilt_delta = abs(metrics.shoulder_tilt_deg - calibration.shoulder_tilt_deg)
             s_stilt = hscale("Hombros desnivelados")
@@ -1159,7 +1274,10 @@ def evaluate_posture(
             if sh_tilt_delta > 0:
                 combo_factors.append(("Hombros desnivelados", sh_tilt_delta / thr.shoulder_tilt_deg))
 
-            _apply_combined_issues(issues, combo_factors, active)
+            if combined_enabled:
+                _apply_combined_issues(
+                    issues, combo_factors, active, sum_threshold=combined_sum_threshold
+                )
 
             severity = max((r for _, r in combo_factors), default=0.0)
             if tensed_shoulders:
@@ -1252,6 +1370,17 @@ def evaluate_posture(
 
         if use_cal and calibration is not None:
             combo_factors = []
+            yaw_delta = abs(metrics.yaw_asymmetry - calibration.yaw_asymmetry)
+            yaw_turned = (yaw_delta >= YAW_TURN_TOLERANCE) or (
+                metrics.mode != calibration.mode
+            )
+            sh_width_change = (
+                abs(metrics.shoulder_width_norm - calibration.shoulder_width_norm)
+                / max(0.05, calibration.shoulder_width_norm)
+                if calibration.shoulder_width_norm > 0 and metrics.shoulder_width_norm > 0
+                else 0.0
+            )
+            torso_turned = yaw_turned and sh_width_change > 0.08
             has_sh_rel_cal = (
                 calibration.left_neck_ratio > 0 and calibration.right_neck_ratio > 0
             )
@@ -1262,33 +1391,35 @@ def evaluate_posture(
                     thr,
                     scale=hscale("Hombros tensos / subidos"),
                     neutral_anchor=neutral_anchor,
+                    shoulder_margin_scale=shoulder_margin_scale,
                 )
-                if has_sh_rel_cal
+                if has_sh_rel_cal and not yaw_turned
                 else (False, False)
             )
             if tensed_shoulders:
                 issues.append("Hombros tensos / subidos")
 
-            s_drop = hscale("Cuello caído o hombros encogidos")
-            ear_floor = calibration.ear_height_ratio * (1.0 - thr.neck_drop_pct * s_drop)
-            nose_floor = calibration.nose_height_ratio * (1.0 - thr.neck_drop_pct * s_drop)
-            nose_dropped = (
-                calibration.nose_height_ratio > 0 and metrics.nose_height_ratio < nose_floor
-            )
-            ear_dropped = (
-                calibration.ear_height_ratio > 0 and metrics.ear_height_ratio < ear_floor
-            )
-            if (not tensed_shoulders and (ear_dropped or nose_dropped)) or thoracic_slump:
-                issues.append("Cuello caído o hombros encogidos")
-            if calibration.ear_height_ratio > 0:
-                ear_drop_r = (
-                    (calibration.ear_height_ratio - metrics.ear_height_ratio)
-                    / max(0.10, calibration.ear_height_ratio)
-                ) / thr.neck_drop_pct
-                if ear_drop_r > 0:
-                    combo_factors.append(("Cuello caído o hombros encogidos", ear_drop_r))
+            if not torso_turned:
+                s_drop = hscale("Cuello caído o hombros encogidos")
+                ear_floor = calibration.ear_height_ratio * (1.0 - thr.neck_drop_pct * s_drop)
+                nose_floor = calibration.nose_height_ratio * (1.0 - thr.neck_drop_pct * s_drop)
+                nose_dropped = (
+                    calibration.nose_height_ratio > 0 and metrics.nose_height_ratio < nose_floor
+                )
+                ear_dropped = (
+                    calibration.ear_height_ratio > 0 and metrics.ear_height_ratio < ear_floor
+                )
+                if (not tensed_shoulders and (ear_dropped or nose_dropped)) or thoracic_slump:
+                    issues.append("Cuello caído o hombros encogidos")
+                if calibration.ear_height_ratio > 0:
+                    ear_drop_r = (
+                        (calibration.ear_height_ratio - metrics.ear_height_ratio)
+                        / max(0.10, calibration.ear_height_ratio)
+                    ) / thr.neck_drop_pct
+                    if ear_drop_r > 0:
+                        combo_factors.append(("Cuello caído o hombros encogidos", ear_drop_r))
 
-            if calibration.shoulder_width_norm > 0:
+            if not yaw_turned and calibration.shoulder_width_norm > 0:
                 width_drop = (
                     calibration.shoulder_width_norm - metrics.shoulder_width_norm
                 ) / max(0.05, calibration.shoulder_width_norm)
@@ -1309,27 +1440,29 @@ def evaluate_posture(
                         )
                     )
 
-            s_fwd = hscale("Cabeza adelantada hacia la pantalla")
-            if (
-                calibration.eye_shoulder_ratio > 0
-                and metrics.eye_shoulder_ratio > 0
-                and metrics.eye_shoulder_ratio
-                > calibration.eye_shoulder_ratio * (1.0 + thr.forward_head_pct * s_fwd)
-            ):
-                issues.append("Cabeza adelantada hacia la pantalla")
-            if calibration.eye_shoulder_ratio > 0 and metrics.eye_shoulder_ratio > 0:
-                fwd_r = (
-                    (metrics.eye_shoulder_ratio - calibration.eye_shoulder_ratio)
-                    / calibration.eye_shoulder_ratio
-                ) / thr.forward_head_pct
-                if fwd_r > 0:
-                    combo_factors.append(("Cabeza adelantada hacia la pantalla", fwd_r))
+            if not yaw_turned:
+                s_fwd = hscale("Cabeza adelantada hacia la pantalla")
+                if (
+                    calibration.eye_shoulder_ratio > 0
+                    and metrics.eye_shoulder_ratio > 0
+                    and metrics.eye_shoulder_ratio
+                    > calibration.eye_shoulder_ratio * (1.0 + thr.forward_head_pct * s_fwd)
+                ):
+                    issues.append("Cabeza adelantada hacia la pantalla")
+                if calibration.eye_shoulder_ratio > 0 and metrics.eye_shoulder_ratio > 0:
+                    fwd_r = (
+                        (metrics.eye_shoulder_ratio - calibration.eye_shoulder_ratio)
+                        / calibration.eye_shoulder_ratio
+                    ) / thr.forward_head_pct
+                    if fwd_r > 0:
+                        combo_factors.append(("Cabeza adelantada hacia la pantalla", fwd_r))
 
             ref_head_scale = _ref_head_scale(calibration)
             lean_inc = (
                 (metrics.head_scale_norm - ref_head_scale) / ref_head_scale
                 if ref_head_scale > 0
                 and metrics.head_scale_norm > 0
+                and not yaw_turned
                 and abs(metrics.yaw_asymmetry - calibration.yaw_asymmetry) < 0.24
                 else 0.0
             )
@@ -1358,28 +1491,33 @@ def evaluate_posture(
 
             s_pitch = hscale("Cuello flexionado / mirando abajo")
             down_delta_r = metrics.head_pitch_ratio - calibration.head_pitch_ratio
-            if down_delta_r > thr.head_pitch_delta * s_pitch:
+            eff_down_thr = thr.head_pitch_delta * (1.25 if yaw_turned else 1.0)
+            if down_delta_r > eff_down_thr * s_pitch:
                 issues.append("Cuello flexionado / mirando abajo")
-            r_down = down_delta_r / thr.head_pitch_delta
+            r_down = down_delta_r / eff_down_thr
 
-            s_pitch_up = hscale("Cuello extendido / mirando arriba")
-            up_delta_r = calibration.head_pitch_ratio - metrics.head_pitch_ratio
-            if up_delta_r > thr.head_pitch_up_delta * s_pitch_up:
-                issues.append("Cuello extendido / mirando arriba")
-            r_up = up_delta_r / thr.head_pitch_up_delta
+            if not yaw_turned:
+                s_pitch_up = hscale("Cuello extendido / mirando arriba")
+                up_delta_r = calibration.head_pitch_ratio - metrics.head_pitch_ratio
+                if up_delta_r > thr.head_pitch_up_delta * s_pitch_up:
+                    issues.append("Cuello extendido / mirando arriba")
+                r_up = up_delta_r / thr.head_pitch_up_delta
+            else:
+                r_up = 0.0
 
             if r_down >= r_up and r_down > 0:
                 combo_factors.append(("Cuello flexionado / mirando abajo", r_down))
             elif r_up > 0:
                 combo_factors.append(("Cuello extendido / mirando arriba", r_up))
 
-            head_tilt_delta = abs(metrics.head_tilt_deg - calibration.head_tilt_deg)
-            if head_tilt_delta > thr.head_tilt_deg * hscale("Cabeza inclinada lateralmente"):
-                issues.append("Cabeza inclinada lateralmente")
-            if head_tilt_delta > 0:
-                combo_factors.append(
-                    ("Cabeza inclinada lateralmente", head_tilt_delta / thr.head_tilt_deg)
-                )
+            if not yaw_turned:
+                head_tilt_delta = abs(metrics.head_tilt_deg - calibration.head_tilt_deg)
+                if head_tilt_delta > thr.head_tilt_deg * hscale("Cabeza inclinada lateralmente"):
+                    issues.append("Cabeza inclinada lateralmente")
+                if head_tilt_delta > 0:
+                    combo_factors.append(
+                        ("Cabeza inclinada lateralmente", head_tilt_delta / thr.head_tilt_deg)
+                    )
 
             sh_tilt_delta = abs(metrics.shoulder_tilt_deg - calibration.shoulder_tilt_deg)
             if sh_tilt_delta > thr.shoulder_tilt_deg * hscale("Hombros desnivelados"):
@@ -1387,13 +1525,17 @@ def evaluate_posture(
             if sh_tilt_delta > 0:
                 combo_factors.append(("Hombros desnivelados", sh_tilt_delta / thr.shoulder_tilt_deg))
 
-            shift_delta = abs(metrics.head_shift_ratio - calibration.head_shift_ratio)
-            if shift_delta > thr.head_shift_ratio * hscale("Cabeza desplazada a un lado"):
-                issues.append("Cabeza desplazada a un lado")
-            if shift_delta > 0:
-                combo_factors.append(("Cabeza desplazada a un lado", shift_delta / thr.head_shift_ratio))
+            if not yaw_turned:
+                shift_delta = abs(metrics.head_shift_ratio - calibration.head_shift_ratio)
+                if shift_delta > thr.head_shift_ratio * hscale("Cabeza desplazada a un lado"):
+                    issues.append("Cabeza desplazada a un lado")
+                if shift_delta > 0:
+                    combo_factors.append(("Cabeza desplazada a un lado", shift_delta / thr.head_shift_ratio))
 
-            _apply_combined_issues(issues, combo_factors, active)
+            if combined_enabled:
+                _apply_combined_issues(
+                    issues, combo_factors, active, sum_threshold=combined_sum_threshold
+                )
             severity = max((r for _, r in combo_factors), default=0.0)
             if tensed_shoulders or thoracic_slump:
                 severity = max(severity, 1.0)
@@ -1499,26 +1641,62 @@ def _blend(old: float, new: float, alpha: float) -> float:
     return alpha * new + (1.0 - alpha) * old
 
 
+def _anchor_from_cal(
+    calibration: Optional[CalibrationData],
+) -> Optional[tuple[float, float, float, float]]:
+    if (
+        calibration is not None
+        and calibration.shoulder_y_norm > 0
+        and calibration.ear_y_norm > 0
+    ):
+        return (
+            calibration.shoulder_x_norm,
+            calibration.shoulder_y_norm,
+            calibration.ear_x_norm,
+            calibration.ear_y_norm,
+        )
+    return None
+
+
 class PostureMonitorState:
     """Gestiona suavizado EMA, tiempos de gracia, cooldown de avisos y calibración."""
 
     def __init__(
         self,
-        grace_seconds: float = 30.0,
-        recovery_seconds: float = 2.0,
-        cooldown_seconds: float = 60.0,
+        grace_seconds: float = 60.0,
+        recovery_seconds: float = 6.0,
+        cooldown_seconds: float = 180.0,
         ema_alpha: float = 0.35,
         sensitivity: str = "normal",
         calibration: Optional[CalibrationData] = None,
+        secondary_calibration: Optional[CalibrationData] = None,
         break_interval_seconds: float = 2400.0,
         break_reset_absence_seconds: float = 45.0,
+        backoff_enabled: bool = True,
+        cooldown_max_seconds: float = 600.0,
+        severity_weighted_grace: bool = True,
+        soft_first_alert: bool = True,
+        shoulder_margin_scale: float = 1.5,
+        combined_enabled: bool = True,
+        combined_sum_threshold: float = 1.65,
     ) -> None:
         self.grace_seconds = max(0.5, float(grace_seconds))
         self.recovery_seconds = max(0.1, float(recovery_seconds))
         self.cooldown_seconds = max(1.0, float(cooldown_seconds))
+        self.backoff_enabled = bool(backoff_enabled)
+        self.cooldown_max_seconds = max(self.cooldown_seconds, float(cooldown_max_seconds))
+        self.severity_weighted_grace = bool(severity_weighted_grace)
+        self.soft_first_alert = bool(soft_first_alert)
+        self.shoulder_margin_scale = max(1.0, float(shoulder_margin_scale))
+        self.combined_enabled = bool(combined_enabled)
+        self.combined_sum_threshold = max(1.0, float(combined_sum_threshold))
         self.ema_alpha = min(1.0, max(0.05, float(ema_alpha)))
         self.sensitivity = sensitivity if sensitivity in PRESETS else "normal"
         self.calibration = calibration
+        self.secondary_calibration = secondary_calibration
+        self._active_monitor: int = (
+            1 if (calibration is not None or secondary_calibration is None) else 2
+        )
         self.break_interval_seconds = max(0.0, float(break_interval_seconds))
         self.break_reset_absence_seconds = max(5.0, float(break_reset_absence_seconds))
 
@@ -1528,28 +1706,40 @@ class PostureMonitorState:
         self._active_issues: list[str] = []
         self._good_since: Optional[float] = None
         self._alerted_in_episode: bool = False
+        self._episode_alert_count: int = 0
         self._last_alert_ts: float = -1e9
         self._last_seen_ts: Optional[float] = None
         self._last_person_ts: Optional[float] = None
         self._seated_since: Optional[float] = None
         self._absent_since: Optional[float] = None
-        self._neutral_anchor: Optional[tuple[float, float, float, float]] = (
-            (
-                calibration.shoulder_x_norm,
-                calibration.shoulder_y_norm,
-                calibration.ear_x_norm,
-                calibration.ear_y_norm,
-            )
-            if calibration is not None
-            and calibration.shoulder_y_norm > 0
-            and calibration.ear_y_norm > 0
-            else None
-        )
+        self._neutral_anchors: dict[int, Optional[tuple[float, float, float, float]]] = {
+            1: _anchor_from_cal(calibration),
+            2: _anchor_from_cal(secondary_calibration),
+        }
         self.decay_rate: float = 2.0
 
         self._cal_active: bool = False
+        self._cal_slot: int = 1
         self._cal_end_ts: float = 0.0
         self._cal_samples: list[PostureMetrics] = []
+
+    def apply_preferences(self, prefs: UserPreferences) -> None:
+        """Actualiza en vivo los parámetros de vigilancia y avisos desde preferencias."""
+        self.grace_seconds = max(0.5, float(prefs.grace_seconds))
+        self.recovery_seconds = max(0.1, float(prefs.recovery_seconds))
+        self.cooldown_seconds = max(1.0, float(prefs.cooldown_seconds))
+        self.backoff_enabled = bool(prefs.backoff_enabled)
+        self.cooldown_max_seconds = max(self.cooldown_seconds, float(prefs.cooldown_max_seconds))
+        self.severity_weighted_grace = bool(prefs.severity_weighted_grace)
+        self.soft_first_alert = bool(prefs.soft_first_alert)
+        self.shoulder_margin_scale = max(1.0, float(prefs.shoulder_margin_scale))
+        self.combined_enabled = bool(prefs.combined_enabled)
+        self.combined_sum_threshold = max(1.0, float(prefs.combined_sum_threshold))
+        if prefs.sensitivity in PRESETS:
+            self.sensitivity = prefs.sensitivity
+        self.break_interval_seconds = (
+            max(0.0, float(prefs.break_minutes) * 60.0) if prefs.break_enabled else 0.0
+        )
 
     def reset_timers(self) -> None:
         self._bad_accum = 0.0
@@ -1557,12 +1747,14 @@ class PostureMonitorState:
         self._active_issues = []
         self._good_since = None
         self._alerted_in_episode = False
+        self._episode_alert_count = 0
         self._last_seen_ts = None
         self._last_person_ts = None
         self._absent_since = None
 
-    def start_calibration(self, now: float, duration: float = 1.5) -> None:
+    def start_calibration(self, now: float, duration: float = 1.5, slot: int = 1) -> None:
         self._cal_active = True
+        self._cal_slot = 2 if slot == 2 else 1
         self._cal_end_ts = now + max(0.3, duration)
         self._cal_samples = []
 
@@ -1572,9 +1764,69 @@ class PostureMonitorState:
         self._cal_end_ts = 0.0
         self._cal_samples = []
 
+    def clear_secondary_calibration(self) -> None:
+        """Elimina la calibración del segundo monitor y vuelve al monitor principal."""
+        self.secondary_calibration = None
+        self._neutral_anchors[2] = None
+        self._active_monitor = 1
+        self._active_issues = []
+        self._smoothed = None
+
+    @property
+    def active_monitor(self) -> int:
+        return self._active_monitor
+
+    @property
+    def active_calibration(self) -> Optional[CalibrationData]:
+        if self._active_monitor == 2 and self.secondary_calibration is not None:
+            return self.secondary_calibration
+        if self.calibration is not None:
+            return self.calibration
+        return self.secondary_calibration
+
+    @property
+    def calibrating_slot(self) -> int:
+        return self._cal_slot
+
     @property
     def neutral_anchor(self) -> Optional[tuple[float, float, float, float]]:
-        return self._neutral_anchor
+        return self._neutral_anchors.get(self._active_monitor)
+
+    def select_calibration(
+        self, metrics: PostureMetrics
+    ) -> tuple[Optional[CalibrationData], int]:
+        """Elige entre monitor 1 y monitor 2 según yaw_asymmetry con histéresis."""
+        cal1 = self.calibration
+        cal2 = self.secondary_calibration
+        if cal1 is None and cal2 is None:
+            return None, 1
+        if cal2 is None:
+            return cal1, 1
+        if cal1 is None:
+            return cal2, 2
+
+        m_two = metrics.mode in TWO_SHOULDER_MODES
+        c1_match = (cal1.mode in TWO_SHOULDER_MODES) == m_two
+        c2_match = (cal2.mode in TWO_SHOULDER_MODES) == m_two
+        if c1_match and not c2_match:
+            return cal1, 1
+        if c2_match and not c1_match:
+            return cal2, 2
+
+        if m_two:
+            d1 = abs(metrics.yaw_asymmetry - cal1.yaw_asymmetry)
+            d2 = abs(metrics.yaw_asymmetry - cal2.yaw_asymmetry)
+            if self._active_monitor == 2:
+                if d1 + MONITOR_SWITCH_HYSTERESIS < d2:
+                    return cal1, 1
+                return cal2, 2
+            if d2 + MONITOR_SWITCH_HYSTERESIS < d1:
+                return cal2, 2
+            return cal1, 1
+
+        if self._active_monitor == 2:
+            return cal2, 2
+        return cal1, 1
 
     @property
     def is_calibrating(self) -> bool:
@@ -1658,14 +1910,25 @@ class PostureMonitorState:
                 near_sh_ear_head_fwd=near_sh_ear_head_fwd,
             )
             if sh_y > 0 and ear_y > 0:
-                self._neutral_anchor = (sh_x, sh_y, ear_x, ear_y)
+                anchor: Optional[tuple[float, float, float, float]] = (sh_x, sh_y, ear_x, ear_y)
+            else:
+                anchor = None
         else:
             cal = CalibrationData(
                 mode="lateral",
                 cva_offset_deg=_robust_center([m.cva_offset_deg for m in lateral_samples]),
             )
+            anchor = None
 
-        self.calibration = cal
+        slot = self._cal_slot
+        if slot == 2:
+            self.secondary_calibration = cal
+            self._neutral_anchors[2] = anchor
+            self._active_monitor = 2
+        else:
+            self.calibration = cal
+            self._neutral_anchors[1] = anchor
+            self._active_monitor = 1
         self._smoothed = None
         self.reset_timers()
         return cal
@@ -1803,6 +2066,7 @@ class PostureMonitorState:
                 should_alert=False,
                 bad_elapsed=0.0,
                 grace_remaining=0.0,
+                active_monitor=self._active_monitor,
             )
 
         if metrics is None:
@@ -1824,6 +2088,7 @@ class PostureMonitorState:
                 grace_remaining=max(0.0, self.grace_seconds - self._bad_accum),
                 should_break_remind=False,
                 seated_seconds=0.0 if self._seated_since is None else max(0.0, now - self._seated_since),
+                active_monitor=self._active_monitor,
             )
 
         self._absent_since = None
@@ -1843,23 +2108,35 @@ class PostureMonitorState:
         )
         self._last_seen_ts = now
         self._last_person_ts = now
+
+        # Selección de monitor sobre métricas crudas (sin retraso EMA)
+        active_cal, chosen_slot = self.select_calibration(metrics)
+        if chosen_slot != self._active_monitor:
+            self._active_monitor = chosen_slot
+            self._smoothed = None
+            self._active_issues = []
+
         smoothed = self._smooth(metrics)
+        cur_anchor = self._neutral_anchors.get(self._active_monitor)
         evaluation = evaluate_posture(
             smoothed,
-            calibration=self.calibration,
+            calibration=active_cal,
             sensitivity=self.sensitivity,
             active_issues=self._active_issues,
-            neutral_anchor=self._neutral_anchor,
+            neutral_anchor=cur_anchor,
+            shoulder_margin_scale=self.shoulder_margin_scale,
+            combined_enabled=self.combined_enabled,
+            combined_sum_threshold=self.combined_sum_threshold,
         )
 
         if evaluation.is_good:
             if self._good_since is None:
                 self._good_since = now
 
-            # Actualizar lentamente el ancla neutra de posición sentado mientras la postura es buena
+            # Actualizar lentamente el ancla neutra del monitor activo mientras la postura es buena
             if smoothed.shoulder_y_norm > 0 and smoothed.ear_y_norm > 0:
-                if self._neutral_anchor is None:
-                    self._neutral_anchor = (
+                if cur_anchor is None:
+                    self._neutral_anchors[self._active_monitor] = (
                         smoothed.shoulder_x_norm,
                         smoothed.shoulder_y_norm,
                         smoothed.ear_x_norm,
@@ -1867,11 +2144,11 @@ class PostureMonitorState:
                     )
                 else:
                     a_anc = min(1.0, max(0.02, dt / 20.0)) if dt > 0 else 0.05
-                    self._neutral_anchor = (
-                        _blend(self._neutral_anchor[0], smoothed.shoulder_x_norm, a_anc),
-                        _blend(self._neutral_anchor[1], smoothed.shoulder_y_norm, a_anc),
-                        _blend(self._neutral_anchor[2], smoothed.ear_x_norm, a_anc),
-                        _blend(self._neutral_anchor[3], smoothed.ear_y_norm, a_anc),
+                    self._neutral_anchors[self._active_monitor] = (
+                        _blend(cur_anchor[0], smoothed.shoulder_x_norm, a_anc),
+                        _blend(cur_anchor[1], smoothed.shoulder_y_norm, a_anc),
+                        _blend(cur_anchor[2], smoothed.ear_x_norm, a_anc),
+                        _blend(cur_anchor[3], smoothed.ear_y_norm, a_anc),
                     )
 
             # Integrador con fuga: un fotograma bueno aislado descuenta un poco en vez de borrar todo
@@ -1883,6 +2160,7 @@ class PostureMonitorState:
 
             if now - self._good_since >= self.recovery_seconds:
                 self._alerted_in_episode = False
+                self._episode_alert_count = 0
                 self._bad_accum = 0.0
                 self._in_bad_run = False
                 self._active_issues = []
@@ -1896,15 +2174,20 @@ class PostureMonitorState:
                 grace_remaining=0.0,
                 should_break_remind=should_break_remind,
                 seated_seconds=seated_seconds,
+                active_monitor=self._active_monitor,
             )
 
         # Postura incorrecta: acumular tiempo (con tope para que recuperarse no tarde minutos)
         self._good_since = None
         self._active_issues = list(evaluation.issues)
+        if self.severity_weighted_grace:
+            rate = min(1.6, max(0.65, 0.65 + (max(1.0, evaluation.severity) - 1.0) * 1.1875))
+        else:
+            rate = 1.0
         if not self._in_bad_run:
             self._in_bad_run = True
         else:
-            self._bad_accum = min(self.grace_seconds + 4.0, self._bad_accum + dt)
+            self._bad_accum = min(self.grace_seconds + 4.0, self._bad_accum + dt * rate)
 
         bad_elapsed = self._bad_accum
 
@@ -1915,16 +2198,38 @@ class PostureMonitorState:
                 metrics=smoothed,
                 should_alert=False,
                 bad_elapsed=bad_elapsed,
-                grace_remaining=self.grace_seconds - bad_elapsed,
+                grace_remaining=max(0.0, (self.grace_seconds - bad_elapsed) / rate),
                 should_break_remind=should_break_remind,
                 seated_seconds=seated_seconds,
+                active_monitor=self._active_monitor,
             )
 
+        # Cooldown global estricto + backoff progresivo dentro del mismo episodio
+        if self._episode_alert_count == 0 or not self.backoff_enabled:
+            required_cooldown = self.cooldown_seconds
+        else:
+            exp = min(10, self._episode_alert_count - 1)
+            required_cooldown = min(
+                max(self.cooldown_seconds, self.cooldown_max_seconds),
+                self.cooldown_seconds * (2 ** exp),
+            )
+
+        elapsed_since_last = now - self._last_alert_ts
         should_alert = False
-        if not self._alerted_in_episode or (now - self._last_alert_ts >= self.cooldown_seconds):
+        alert_level = "none"
+        cooldown_remaining = 0.0
+        if elapsed_since_last >= required_cooldown:
             should_alert = True
+            alert_level = (
+                "suave"
+                if (self.soft_first_alert and self._episode_alert_count == 0)
+                else "completo"
+            )
+            self._episode_alert_count += 1
             self._alerted_in_episode = True
             self._last_alert_ts = now
+        else:
+            cooldown_remaining = max(0.0, required_cooldown - elapsed_since_last)
 
         return MonitorUpdate(
             status="alerta",
@@ -1935,4 +2240,7 @@ class PostureMonitorState:
             grace_remaining=0.0,
             should_break_remind=should_break_remind,
             seated_seconds=seated_seconds,
+            alert_level=alert_level,
+            cooldown_remaining=cooldown_remaining,
+            active_monitor=self._active_monitor,
         )
