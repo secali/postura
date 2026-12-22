@@ -44,3 +44,11 @@ The system SHALL run on-demand posture reviews using `agy -p --output-format jso
 #### Scenario: Modelo por defecto configurado
 - **WHEN** se consulta `DEFAULT_AI_MODEL` en `ai_reviewer.py`
 - **THEN** su valor es `"gemini-helium-low"`
+
+### Requirement: Compatibilidad multiplataforma Linux y Windows
+
+The system SHALL run natively on both Linux and Windows without extra third-party dependencies for OS integration: using `CAP_V4L2` on Linux and `CAP_DSHOW`/`CAP_MSMF`/`CAP_ANY` fallback with sequential index probing on Windows; `notify-send` on Linux and PowerShell Toast (with `NotifyIcon` fallback) on Windows; `pw-play`/`paplay`/`aplay` on Linux and `winsound` (with `MessageBeep` fallback) on Windows; Piper TTS (resolving `piper.exe` on Windows and `piper` on Linux) with fallback to `spd-say`/`espeak-ng` on Linux and PowerShell SAPI (`System.Speech`) on Windows; and Unicode-safe image/model loading (`cv2.imencode`/`cv2.imdecode` in `captures.py` and `BaseOptions(model_asset_buffer=...)` in `postura.py`). All Windows subprocess invocations MUST pass user-derived text via environment variables and use `CREATE_NO_WINDOW`.
+
+#### Scenario: E/S de imágenes y fallback de audio/notificaciones en Windows
+- **WHEN** el sistema se ejecuta con `sys.platform == "win32"` y guarda/lee capturas en rutas Unicode, reproduce timbre/voz sin Piper o envía una notificación de escritorio
+- **THEN** codifica/decodifica JPEG en memoria, usa `winsound` (con fallback `MessageBeep`), invoca PowerShell con `CREATE_NO_WINDOW` y variables de entorno (`POSTURA_TTS_TEXT`, `POSTURA_NOTIFY_TITLE`, `POSTURA_NOTIFY_BODY`) y sondea índices de webcam secuenciales cuando no existe `/sys/class/video4linux`

@@ -58,7 +58,7 @@ The system SHALL detect sustained upward head extension (`"Cuello extendido / mi
 
 ### Requirement: Detección de cabeza adelantada y hombros
 
-The system SHALL detect forward head (`"Cabeza adelantada (cervical)"` / `"Cabeza adelantada hacia la pantalla"` / `"Cuello adelantado (vista lateral)"`), raised shoulders (`"Hombros tensos / subidos"`), protracted/rounded shoulders (`"Hombros adelantados / encorvados"`), and vertical neck/torso drop (`"Cuello caído o hombros encogidos"`). In `_check_raised_shoulders`, the system SHALL enforce a bilateral `level_head` check (using `head_pitch_deg` in `oblicua` when available) and SHALL distinguish healthy chair reclining, pure horizontal yaw turns, and thoracic slump from shoulder faults.
+The system SHALL detect forward head (`"Cabeza adelantada (cervical)"` / `"Cabeza adelantada hacia la pantalla"` / `"Cuello adelantado (vista lateral)"`), raised shoulders (`"Hombros tensos / subidos"`), protracted/rounded shoulders (`"Hombros adelantados / encorvados"`), and vertical neck/torso drop (`"Cuello caído o hombros encogidos"`). In `_check_raised_shoulders`, the system SHALL enforce a bilateral `level_head` check (using `head_pitch_deg` in `oblicua` when available), accept an optional `shoulder_margin_scale` (default `1.0` in `evaluate_posture`, `1.5` in `PostureMonitorState` / `jornada` profile) to tolerate minor clothing/movement variations, and SHALL distinguish healthy chair reclining, pure horizontal yaw turns, and thoracic slump from shoulder faults.
 
 #### Scenario: Reclinación sana o giro horizontal de cabeza
 - **WHEN** el usuario se reclina hacia el respaldo o gira la cabeza horizontalmente (yaw) en vista oblicua
@@ -82,7 +82,7 @@ The system SHALL detect sustained forward leaning as a block (`"Inclinado hacia 
 
 ### Requirement: Evaluación combinada multipunto
 
-The system SHALL evaluate orthogonal normalized posture ratios (`value / threshold`) in calibrated `oblicua` and `frontal` modes when no single rule crosses `100%`. If at least two distinct orthogonal factors meet `ratio >= 0.68 * s_combo` and the sum of the top two satisfies `top1 + top2 >= 1.48 * s_combo` (with `s_combo = 0.85` if `len(active) >= 2`, else `1.0`), the system SHALL emit the top two issue labels. Opposing or same-axis metrics (flexion vs extension; raised vs dropped) MUST NOT be counted as two separate factors.
+The system SHALL evaluate orthogonal normalized posture ratios (`value / threshold`) in calibrated `oblicua` and `frontal` modes when no single rule crosses `100%` and `combined_enabled` is `True`. If at least two distinct orthogonal factors meet `ratio >= 0.68 * s_combo` and the sum of the top two satisfies `top1 + top2 >= combined_sum_threshold * s_combo` (with `combined_sum_threshold` defaulting to `1.48` in `evaluate_posture` and `1.65` in `PostureMonitorState` / `jornada` profile, and `s_combo = 0.85` if `len(active) >= 2`, else `1.0`), the system SHALL emit the top two issue labels. Opposing or same-axis metrics (flexion vs extension; raised vs dropped) MUST NOT be counted as two separate factors.
 
 #### Scenario: Dos desvíos moderados simultáneos (reposabrazos o slouch multipunto)
 - **WHEN** hombro caído ~4.8° y cabeza ladeada ~6.2° ocurren juntos en modo `media-alta`
@@ -99,3 +99,11 @@ The system SHALL return a non-negative `severity` ratio (`value / threshold`, ro
 #### Scenario: Escalado monotónico de severidad
 - **WHEN** se evalúan una postura neutra, un desvío leve de hombros y un desvío más marcado en modo frontal calibrado
 - **THEN** `severity` es `< 0.1` en postura neutra, `> 1.0` en desvío leve y estrictamente mayor en el desvío marcado
+
+### Requirement: Tolerancia a giro horizontal entre monitores
+
+The system SHALL treat a frame as horizontally turned (`yaw_turned`) in calibrated `oblicua` and `frontal` modes when `|yaw_asymmetry - calibration.yaw_asymmetry| >= YAW_TURN_TOLERANCE` (`0.35`, skipping the yaw delta check on legacy oblique calibrations where `yaw_asymmetry == 0.0`) or when `metrics.mode != calibration.mode`. While `yaw_turned` is active, perspective-sensitive rules (forward head, upward extension, head tilt, lateral head shift, raised shoulders, forward lean, and protracted shoulders) MUST be suppressed, downward flexion SHALL be evaluated using `head_pitch_ratio` with a `1.25×` margin, and vertical torso-drop rules SHALL be suppressed when projected shoulder width also changes by more than `8%`. Posture-invariant checks (`"Espalda escurrida en la silla"` and `"Hombros desnivelados"`) SHALL remain active.
+
+#### Scenario: Giro de cabeza hacia un monitor lateral sin falsos positivos
+- **WHEN** el usuario está calibrado en vista `oblicua` y gira hacia vista `frontal` o supera `YAW_TURN_TOLERANCE` con la espalda erguida
+- **THEN** no se emiten falsos positivos de cabeza adelantada, extensión, inclinación lateral ni hombros tensos, mientras `"Espalda escurrida en la silla"` y `"Hombros desnivelados"` siguen activos
